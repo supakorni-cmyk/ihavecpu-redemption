@@ -6,6 +6,8 @@ import { useSession, signIn } from "next-auth/react";
 import { db } from "@/lib/firebase";
 import { doc, onSnapshot } from "firebase/firestore";
 
+const GOOGLE_FORM_REGISTER_URL = "https://forms.gle/CgAFzsogjZd13Hd17";
+
 type AttendeeData = {
   found: boolean;
   rowIndex?: number;
@@ -24,6 +26,7 @@ export default function EventCheckInPage() {
   const [attendee, setAttendee] = useState<AttendeeData | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [notRegistered, setNotRegistered] = useState(false);
   const [verifiedAt, setVerifiedAt] = useState<string | null>(null);
 
   // 🔍 Lookup attendee by Email, Name, or Phone Number
@@ -33,6 +36,7 @@ export default function EventCheckInPage() {
 
     setLoading(true);
     setErrorMsg(null);
+    setNotRegistered(false);
 
     try {
       const res = await fetch(
@@ -48,6 +52,7 @@ export default function EventCheckInPage() {
       if (!data.found) {
         setAttendee(null);
         setActiveQuery(null);
+        setNotRegistered(true);
         setErrorMsg(
           `ไม่พบข้อมูล "${cleaned}" ในรายชื่อผู้ลงทะเบียน กรุณาลองค้นหาด้วยอีเมล ชื่อ-นามสกุล หรือเบอร์โทรศัพท์`
         );
@@ -160,6 +165,7 @@ export default function EventCheckInPage() {
     setActiveQuery(null);
     setAttendee(null);
     setErrorMsg(null);
+    setNotRegistered(false);
     setVerifiedAt(null);
   };
 
@@ -217,7 +223,7 @@ export default function EventCheckInPage() {
               ยืนยันตัวตนและรับสิทธิ์สำเร็จ! 🎉
             </p>
             <p className="text-xs text-gray-300">
-              iHAVECPU RED TEAM DAY — Event Pass
+              iHAVECPU CHIANG MAI — Event Pass
             </p>
             {verifiedAt && (
               <p className="text-xs text-gray-400 pt-2 border-t border-white/10 font-mono">
@@ -250,7 +256,7 @@ export default function EventCheckInPage() {
       <main className="min-h-screen bg-gradient-to-b from-red-950/60 via-gray-900 to-gray-950 flex flex-col items-center justify-center p-5 text-white select-none">
         <div className="w-full max-w-md bg-white/10 backdrop-blur-xl border border-white/20 rounded-3xl p-8 shadow-2xl text-center">
           <span className="inline-block px-4 py-1 rounded-full bg-red-600 text-white text-xs font-bold uppercase tracking-widest mb-3 shadow">
-            iHAVECPU RED TEAM DAY
+            iHAVECPU CHIANG MAI
           </span>
 
           <h1 className="text-2xl font-extrabold text-white mb-1">
@@ -308,16 +314,45 @@ export default function EventCheckInPage() {
           <h1 className="text-3xl font-extrabold tracking-tight text-white">
             iHAVECPU
           </h1>
-          <p className="text-lg font-bold text-red-500">RED TEAM DAY</p>
+          <p className="text-lg font-bold text-red-500">CHIANG MAI</p>
           <p className="text-sm text-gray-300 mt-2">
             กรอกอีเมล ชื่อ-นามสกุล หรือเบอร์โทรศัพท์ที่ใช้ลงทะเบียนเพื่อรับ QR Code
           </p>
         </div>
 
-        {/* Error Alert */}
+        {/* Error Alert + Registration CTA if not found */}
         {errorMsg && (
-          <div className="mb-5 p-3.5 rounded-xl bg-red-500/15 border border-red-500/40 text-red-200 text-sm text-center">
-            {errorMsg}
+          <div className="mb-5 p-4 rounded-2xl bg-red-500/15 border border-red-500/40 text-red-200 text-sm text-center space-y-3">
+            <p>{errorMsg}</p>
+
+            {notRegistered && (
+              <div className="pt-2 border-t border-red-500/25">
+                <p className="text-xs text-gray-300 mb-2">
+                  ยังไม่ได้ลงทะเบียนเข้าร่วมงานใช่ไหม?
+                </p>
+                <a
+                  href={GOOGLE_FORM_REGISTER_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-2 w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-gray-950 font-bold text-sm shadow-lg transition-all"
+                >
+                  <span>ลงทะเบียนเข้าร่วมงานที่นี่ (Google Form)</span>
+                  <svg
+                    className="w-4 h-4"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                    strokeWidth={2.5}
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25"
+                    />
+                  </svg>
+                </a>
+              </div>
+            )}
           </div>
         )}
 
