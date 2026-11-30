@@ -33,7 +33,7 @@ export default function Navbar() {
                 className="h-8 w-auto object-contain" 
             />
             <span className="text-white text-xl font-medium tracking-normal border-l pl-2 border-gray-600">
-                Redemption
+                MARKETING
             </span>
             </Link>
           </div>
