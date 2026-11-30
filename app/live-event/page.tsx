@@ -393,7 +393,7 @@ export default function LiveEventDisplayBoard() {
                   </div>
 
                   {/* Prize Name */}
-                  <h3 className="text-xl md:text-2xl font-black text-white mt-1 drop-shadow tracking-wide truncate px-2">
+                  <h3 className="text-xl md:text-2xl font-black text-white mt-1 drop-shadow tracking-wide line-clamp-2 px-2">
                     {activeShowcasePrize.name}
                   </h3>
                 </div>
