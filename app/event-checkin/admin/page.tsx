@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useSession, signIn } from "next-auth/react";
-import { Html5QrcodeScanner } from "html5-qrcode";
+import { Html5Qrcode } from "html5-qrcode";
 
 type VerifiedAttendee = {
   found: boolean;
@@ -34,7 +34,14 @@ export default function EventCheckInAdminPage() {
     text: string;
   } | null>(null);
 
-  const scannerRef = useRef<Html5QrcodeScanner | null>(null);
+  // 📷 Direct Html5Qrcode Camera State
+  const [isScanning, setIsScanning] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const html5QrRef = useRef<Html5Qrcode | null>(null);
+  const lastScannedRef = useRef<{ text: string; time: number }>({
+    text: "",
+    time: 0,
+  });
 
   // Restore staff password unlock from current browser tab session
   useEffect(() => {
@@ -91,7 +98,23 @@ export default function EventCheckInAdminPage() {
     }
   };
 
-  const handleStaffLogout = () => {
+  const stopScanner = useCallback(async () => {
+    if (html5QrRef.current) {
+      try {
+        if (html5QrRef.current.isScanning) {
+          await html5QrRef.current.stop();
+        }
+        html5QrRef.current.clear();
+      } catch {
+        // Ignore cleanup errors
+      }
+      html5QrRef.current = null;
+    }
+    setIsScanning(false);
+  }, []);
+
+  const handleStaffLogout = async () => {
+    await stopScanner();
     sessionStorage.removeItem(STAFF_SESSION_KEY);
     setStaffUnlocked(false);
     setAttendee(null);
@@ -99,7 +122,7 @@ export default function EventCheckInAdminPage() {
   };
 
   // 🔍 Lookup Attendee by Email, Name, or Telephone Number
-  const lookupAttendee = async (rawQuery: string) => {
+  const lookupAttendee = useCallback(async (rawQuery: string) => {
     const cleaned = rawQuery.trim();
     if (!cleaned) return;
 
@@ -142,36 +165,86 @@ export default function EventCheckInAdminPage() {
     } finally {
       setLoadingLookup(false);
     }
-  };
+  }, []);
 
-  // 📷 Initialize QR Code Scanner once unlocked
+  // 📷 Start Camera & Trigger Browser Permission Prompt
+  const startScanner = useCallback(async () => {
+    setCameraError(null);
+
+    if (typeof window !== "undefined" && !window.isSecureContext) {
+      setCameraError(
+        "เบราว์เซอร์บล็อกกล้องเนื่องจากไม่ได้เปิดผ่าน HTTPS กรุณาเข้าผ่าน https:// หรือ localhost"
+      );
+      return;
+    }
+
+    try {
+      await stopScanner();
+
+      // Explicitly request camera access first to trigger browser permission popup
+      const cameras = await Html5Qrcode.getCameras();
+      if (!cameras || cameras.length === 0) {
+        setCameraError("ไม่พบกล้องบนอุปกรณ์นี้");
+        return;
+      }
+
+      const scanner = new Html5Qrcode("staff-qr-reader");
+      html5QrRef.current = scanner;
+
+      await scanner.start(
+        { facingMode: "environment" },
+        { fps: 10, qrbox: { width: 240, height: 240 } },
+        (decodedText) => {
+          const scannedValue = decodedText.trim();
+          if (!scannedValue) return;
+
+          // Debounce identical scans within 3 seconds
+          const now = Date.now();
+          if (
+            lastScannedRef.current.text === scannedValue &&
+            now - lastScannedRef.current.time < 3000
+          ) {
+            return;
+          }
+          lastScannedRef.current = { text: scannedValue, time: now };
+
+          setManualQuery(scannedValue);
+          lookupAttendee(scannedValue);
+        },
+        () => {
+          // Ignore continuous frame scan misses
+        }
+      );
+
+      setIsScanning(true);
+    } catch (err: unknown) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      if (
+        rawMessage.includes("NotAllowedError") ||
+        rawMessage.toLowerCase().includes("permission")
+      ) {
+        setCameraError(
+          "ไม่ได้รับอนุญาตให้ใช้กล้อง กรุณากดอนุญาต (Allow) ในการตั้งค่าเบราว์เซอร์แล้วลองใหม่"
+        );
+      } else {
+        setCameraError(`ไม่สามารถเปิดกล้องได้: ${rawMessage}`);
+      }
+      setIsScanning(false);
+    }
+  }, [lookupAttendee, stopScanner]);
+
+  // Auto-start camera once unlocked & clean up on unmount
   useEffect(() => {
     if (!hasAccess) return;
-
-    const scanner = new Html5QrcodeScanner(
-      "staff-qr-reader",
-      { fps: 10, qrbox: { width: 240, height: 240 } },
-      false
-    );
-
-    scanner.render(
-      (decodedText) => {
-        const scannedValue = decodedText.trim();
-        if (!scannedValue) return;
-        setManualQuery(scannedValue);
-        lookupAttendee(scannedValue);
-      },
-      () => {
-        // Ignore continuous frame scan misses
-      }
-    );
-
-    scannerRef.current = scanner;
+    const timer = setTimeout(() => {
+      startScanner();
+    }, 150);
 
     return () => {
-      scanner.clear().catch(() => {});
+      clearTimeout(timer);
+      stopScanner();
     };
-  }, [hasAccess]);
+  }, [hasAccess, startScanner, stopScanner]);
 
   // ✅ Confirm Check-In / Mark as CLAIMED
   const handleConfirmVerify = async () => {
@@ -220,6 +293,7 @@ export default function EventCheckInAdminPage() {
     setManualQuery("");
     setAttendee(null);
     setFeedback(null);
+    lastScannedRef.current = { text: "", time: 0 };
   };
 
   // ============================================================================
@@ -326,13 +400,39 @@ export default function EventCheckInAdminPage() {
         </div>
 
         {/* QR Scanner Card */}
-        <div className="bg-black/40 border border-white/15 rounded-3xl p-5 shadow-xl">
-          <h2 className="text-sm font-bold uppercase tracking-wider text-gray-300 mb-3 text-center">
-            📷 สแกน QR Code ผู้เข้าร่วมงาน
-          </h2>
+        <div className="bg-black/40 border border-white/15 rounded-3xl p-5 shadow-xl space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold uppercase tracking-wider text-gray-300">
+              📷 สแกน QR Code ผู้เข้าร่วมงาน
+            </h2>
+            {!isScanning ? (
+              <button
+                type="button"
+                onClick={startScanner}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white transition-all cursor-pointer"
+              >
+                เปิดกล้องสแกน
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={stopScanner}
+                className="px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-gray-200 transition-all cursor-pointer"
+              >
+                ปิดกล้อง
+              </button>
+            )}
+          </div>
+
+          {cameraError && (
+            <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs text-center">
+              {cameraError}
+            </div>
+          )}
+
           <div
             id="staff-qr-reader"
-            className="w-full overflow-hidden rounded-2xl bg-white text-gray-900"
+            className="w-full min-h-[260px] overflow-hidden rounded-2xl bg-black/60"
           />
         </div>
 
