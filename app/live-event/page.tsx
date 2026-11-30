@@ -277,7 +277,7 @@ export default function LiveEventDisplayBoard() {
           iHAVECPU
         </h1>
         <h2 className={`text-4xl md:text-6xl font-extrabold tracking-tight drop-shadow-2xl text-red-500`}>
-          CHIANG MAI
+          RED TEAM DAY
         </h2>
       </div>
 
