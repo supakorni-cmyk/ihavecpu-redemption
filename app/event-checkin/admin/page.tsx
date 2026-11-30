@@ -144,7 +144,7 @@ export default function EventCheckInAdminPage() {
     }
   };
 
-  // 📷 Initialize QR Code Scanner once unlocked
+  // 📷 Initialize QR Code Scanner (from page_3.tsx)
   useEffect(() => {
     if (!hasAccess) return;
 
@@ -173,7 +173,7 @@ export default function EventCheckInAdminPage() {
     };
   }, [hasAccess]);
 
-  // ✅ Confirm Check-In / Mark as CLAIMED
+  // ✅ Confirm Check-In / Mark as CLAIMED (Updates Google Sheets + User Phone Screen)
   const handleConfirmVerify = async () => {
     if (!attendee || claiming) return;
 
@@ -303,7 +303,7 @@ export default function EventCheckInAdminPage() {
     <main className="min-h-screen bg-gray-900 text-white py-8 px-4">
       <div className="max-w-xl mx-auto space-y-6">
         {/* Header */}
-        <div className="text-center relative">
+        <div className="text-center">
           <span className="inline-block px-3.5 py-1 rounded-full bg-red-600/20 border border-red-500/40 text-red-400 text-xs font-bold uppercase tracking-widest mb-2">
             Staff Verification Panel
           </span>
