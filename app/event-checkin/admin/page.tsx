@@ -14,8 +14,16 @@ type VerifiedAttendee = {
   status: string;
 };
 
+const STAFF_SESSION_KEY = "ihavecpu_staff_verified";
+
 export default function EventCheckInAdminPage() {
   const { data: session, status: sessionStatus } = useSession();
+
+  // 🔐 Staff Password Auth State
+  const [staffUnlocked, setStaffUnlocked] = useState(false);
+  const [passwordInput, setPasswordInput] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const [manualQuery, setManualQuery] = useState("");
   const [attendee, setAttendee] = useState<VerifiedAttendee | null>(null);
@@ -28,16 +36,67 @@ export default function EventCheckInAdminPage() {
 
   const scannerRef = useRef<Html5QrcodeScanner | null>(null);
 
-  // Admin Access Check (matching Navbar.tsx)
+  // Restore staff password unlock from current browser tab session
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      if (sessionStorage.getItem(STAFF_SESSION_KEY) === "true") {
+        setStaffUnlocked(true);
+      }
+    }
+  }, []);
+
+  // Optional Google Admin check (auto-unlocks if signed in as admin)
   const adminEmails = (process.env.NEXT_PUBLIC_ADMIN_EMAIL || "")
     .split(",")
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
-  const isAdmin =
-    adminEmails.length === 0 ||
-    (session?.user?.email
-      ? adminEmails.includes(session.user.email.toLowerCase())
-      : false);
+
+  const isGoogleAdmin =
+    sessionStatus === "authenticated" &&
+    adminEmails.length > 0 &&
+    Boolean(session?.user?.email) &&
+    adminEmails.includes(session!.user!.email!.toLowerCase());
+
+  const hasAccess = staffUnlocked || isGoogleAdmin;
+
+  // 🔑 Verify Staff Event Password
+  const handlePasswordLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passwordInput.trim()) return;
+
+    setAuthLoading(true);
+    setAuthError(null);
+
+    try {
+      const res = await fetch("/api/staff-auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: passwordInput }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "รหัสผ่านไม่ถูกต้อง");
+      }
+
+      sessionStorage.setItem(STAFF_SESSION_KEY, "true");
+      setStaffUnlocked(true);
+      setPasswordInput("");
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : "ไม่สามารถเข้าสู่ระบบได้";
+      setAuthError(message);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleStaffLogout = () => {
+    sessionStorage.removeItem(STAFF_SESSION_KEY);
+    setStaffUnlocked(false);
+    setAttendee(null);
+    setFeedback(null);
+  };
 
   // 🔍 Lookup Attendee by Email, Name, or Telephone Number
   const lookupAttendee = async (rawQuery: string) => {
@@ -85,9 +144,9 @@ export default function EventCheckInAdminPage() {
     }
   };
 
-  // 📷 Initialize QR Code Scanner
+  // 📷 Initialize QR Code Scanner once unlocked
   useEffect(() => {
-    if (sessionStatus !== "authenticated" || !isAdmin) return;
+    if (!hasAccess) return;
 
     const scanner = new Html5QrcodeScanner(
       "staff-qr-reader",
@@ -112,9 +171,9 @@ export default function EventCheckInAdminPage() {
     return () => {
       scanner.clear().catch(() => {});
     };
-  }, [sessionStatus, isAdmin]);
+  }, [hasAccess]);
 
-  // ✅ Confirm Check-In / Mark as CLAIMED (Updates Google Sheets + User Phone Screen)
+  // ✅ Confirm Check-In / Mark as CLAIMED
   const handleConfirmVerify = async () => {
     if (!attendee || claiming) return;
 
@@ -163,52 +222,88 @@ export default function EventCheckInAdminPage() {
     setFeedback(null);
   };
 
-  // Auth Gate
-  if (sessionStatus === "loading") {
+  // ============================================================================
+  // 🔐 STAFF PASSWORD GATE (No Google Sign-In Required)
+  // ============================================================================
+  if (!hasAccess) {
     return (
-      <main className="min-h-screen bg-gray-900 flex items-center justify-center text-white">
-        <p className="text-lg animate-pulse">กำลังตรวจสอบสิทธิ์เจ้าหน้าที่...</p>
-      </main>
-    );
-  }
+      <main className="min-h-screen bg-gray-900 flex flex-col items-center justify-center p-6 text-white">
+        <div className="max-w-md w-full bg-black/50 backdrop-blur-lg border border-white/15 rounded-3xl p-8 shadow-2xl">
+          <div className="text-center mb-6">
+            <span className="inline-block px-3.5 py-1 rounded-full bg-red-600/20 border border-red-500/40 text-red-400 text-xs font-bold uppercase tracking-widest mb-3">
+              Staff Access
+            </span>
+            <h1 className="text-2xl font-extrabold">Staff Verification</h1>
+            <p className="text-sm text-gray-300 mt-1">
+              กรอกรหัสผ่านสำหรับเจ้าหน้าที่เพื่อเปิดใช้งานระบบสแกน
+            </p>
+          </div>
 
-  if (!session) {
-    return (
-      <main className="min-h-screen bg-gray-900 flex flex-col items-center justify-center p-6 text-white text-center">
-        <div className="max-w-md w-full bg-black/50 border border-white/15 rounded-3xl p-8 shadow-2xl">
-          <h1 className="text-2xl font-extrabold mb-2">Staff Verification</h1>
-          <p className="text-sm text-gray-300 mb-6">
-            กรุณาเข้าสู่ระบบด้วยบัญชี Admin เพื่อใช้งานระบบตรวจสอบผู้เข้าร่วมงาน
-          </p>
+          {authError && (
+            <div className="mb-4 p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-red-200 text-sm text-center">
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={handlePasswordLogin} className="space-y-4">
+            <div>
+              <label
+                htmlFor="staffPassword"
+                className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1.5"
+              >
+                Staff Password
+              </label>
+              <input
+                id="staffPassword"
+                type="password"
+                required
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="••••••••"
+                disabled={authLoading}
+                className="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 text-white placeholder-gray-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={authLoading || !passwordInput.trim()}
+              className="w-full py-3.5 px-4 rounded-xl bg-red-600 hover:bg-red-500 disabled:bg-gray-700 disabled:text-gray-400 font-bold text-white shadow-lg transition-all cursor-pointer"
+            >
+              {authLoading ? "กำลังตรวจสอบ..." : "เข้าสู่ระบบเจ้าหน้าที่"}
+            </button>
+          </form>
+
+          {/* Optional Google Admin Sign-In */}
+          <div className="relative my-6">
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full border-t border-white/15" />
+            </div>
+            <div className="relative flex justify-center text-xs uppercase">
+              <span className="bg-gray-900 px-3 text-gray-400">หรือ</span>
+            </div>
+          </div>
+
           <button
+            type="button"
             onClick={() => signIn("google")}
-            className="w-full py-3 px-4 rounded-xl bg-red-600 hover:bg-red-500 font-bold text-white transition-all cursor-pointer"
+            className="w-full py-2.5 px-4 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-gray-200 font-medium text-sm transition-all cursor-pointer"
           >
-            Sign In with Google
+            Sign In with Admin Google Account
           </button>
         </div>
       </main>
     );
   }
 
-  if (!isAdmin) {
-    return (
-      <main className="min-h-screen bg-gray-900 flex items-center justify-center p-6 text-white text-center">
-        <div className="max-w-md w-full bg-red-950/40 border border-red-500/40 rounded-3xl p-8">
-          <h1 className="text-2xl font-bold text-red-400 mb-2">Access Denied</h1>
-          <p className="text-sm text-gray-300">
-            บัญชี {session.user?.email} ไม่มีสิทธิ์เข้าถึงหน้าเจ้าหน้าที่
-          </p>
-        </div>
-      </main>
-    );
-  }
-
+  // ============================================================================
+  // 📷 STAFF SCANNER & VERIFICATION DASHBOARD
+  // ============================================================================
   return (
     <main className="min-h-screen bg-gray-900 text-white py-8 px-4">
       <div className="max-w-xl mx-auto space-y-6">
         {/* Header */}
-        <div className="text-center">
+        <div className="text-center relative">
           <span className="inline-block px-3.5 py-1 rounded-full bg-red-600/20 border border-red-500/40 text-red-400 text-xs font-bold uppercase tracking-widest mb-2">
             Staff Verification Panel
           </span>
@@ -218,6 +313,16 @@ export default function EventCheckInAdminPage() {
           <p className="text-sm text-gray-400 mt-1">
             สแกน QR Code หรือค้นหาด้วย อีเมล / ชื่อ-นามสกุล / เบอร์โทรศัพท์
           </p>
+
+          {staffUnlocked && !isGoogleAdmin && (
+            <button
+              type="button"
+              onClick={handleStaffLogout}
+              className="mt-2 text-xs text-gray-400 hover:text-red-400 underline transition-colors"
+            >
+              ล็อกหน้าจอเจ้าหน้าที่ (Lock)
+            </button>
+          )}
         </div>
 
         {/* QR Scanner Card */}
