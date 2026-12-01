@@ -14,7 +14,78 @@ type VerifiedAttendee = {
   status: string;
 };
 
+type QueuedClaim = {
+  rowIndex: number;
+  email: string;
+  name: string;
+  queuedAt: string;
+};
+
 const STAFF_SESSION_KEY = "ihavecpu_staff_verified";
+const OFFLINE_QUEUE_KEY = "ihavecpu_offline_claim_queue";
+const AUTO_CLAIM_PREF_KEY = "ihavecpu_auto_claim_mode";
+
+// 🔊 Web Audio API Chimes + Haptic Vibration
+function triggerStaffFeedback(
+  kind: "found" | "success" | "warning" | "error"
+) {
+  if (typeof window === "undefined") return;
+
+  if ("vibrate" in navigator) {
+    try {
+      if (kind === "found") navigator.vibrate(120);
+      else if (kind === "success") navigator.vibrate(220);
+      else if (kind === "warning") navigator.vibrate([120, 80, 120]);
+      else if (kind === "error") navigator.vibrate([250, 100, 250]);
+    } catch {
+      // Ignore unsupported devices
+    }
+  }
+
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    const playTone = (
+      freq: number,
+      startOffset: number,
+      duration: number,
+      type: OscillatorType = "sine"
+    ) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
+      gain.gain.setValueAtTime(0.18, ctx.currentTime + startOffset);
+      gain.gain.exponentialRampToValueAtTime(
+        0.001,
+        ctx.currentTime + startOffset + duration
+      );
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + startOffset);
+      osc.stop(ctx.currentTime + startOffset + duration);
+    };
+
+    if (kind === "found") {
+      playTone(880, 0, 0.14);
+    } else if (kind === "success") {
+      playTone(660, 0, 0.12);
+      playTone(1046.5, 0.13, 0.22);
+    } else if (kind === "warning") {
+      playTone(440, 0, 0.14, "triangle");
+      playTone(440, 0.18, 0.14, "triangle");
+    } else if (kind === "error") {
+      playTone(220, 0, 0.28, "sawtooth");
+    }
+  } catch {
+    // Ignore audio autoplay restrictions
+  }
+}
 
 export default function EventCheckInAdminPage() {
   const { data: session, status: sessionStatus } = useSession();
@@ -25,14 +96,25 @@ export default function EventCheckInAdminPage() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  // ⚡ Auto-Claim on Scan Toggle State (Enabled by default for fast queue flow)
+  const [autoClaimOnScan, setAutoClaimOnScan] = useState(true);
+
   const [manualQuery, setManualQuery] = useState("");
   const [attendee, setAttendee] = useState<VerifiedAttendee | null>(null);
+  const [duplicateMatches, setDuplicateMatches] = useState<VerifiedAttendee[]>(
+    []
+  );
   const [loadingLookup, setLoadingLookup] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const [feedback, setFeedback] = useState<{
-    type: "success" | "error" | "info";
+    type: "success" | "error" | "warning";
     text: string;
   } | null>(null);
+
+  // 📡 Offline Queue & Network Status State
+  const [isOnline, setIsOnline] = useState(true);
+  const [offlineQueue, setOfflineQueue] = useState<QueuedClaim[]>([]);
+  const [syncingQueue, setSyncingQueue] = useState(false);
 
   // 📷 Direct Html5Qrcode Camera State
   const [isScanning, setIsScanning] = useState(false);
@@ -43,16 +125,117 @@ export default function EventCheckInAdminPage() {
     time: 0,
   });
 
-  // Restore staff password unlock from current browser tab session
+  // Restore staff password unlock, Auto-Claim preference & offline queue
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      if (sessionStorage.getItem(STAFF_SESSION_KEY) === "true") {
-        setStaffUnlocked(true);
+    if (typeof window === "undefined") return;
+
+    if (sessionStorage.getItem(STAFF_SESSION_KEY) === "true") {
+      setStaffUnlocked(true);
+    }
+
+    const savedAutoClaim = localStorage.getItem(AUTO_CLAIM_PREF_KEY);
+    if (savedAutoClaim !== null) {
+      setAutoClaimOnScan(savedAutoClaim === "true");
+    }
+
+    setIsOnline(navigator.onLine);
+    try {
+      const savedQueue = localStorage.getItem(OFFLINE_QUEUE_KEY);
+      if (savedQueue) {
+        setOfflineQueue(JSON.parse(savedQueue));
       }
+    } catch {
+      // Ignore corrupt storage
     }
   }, []);
 
-  // Optional Google Admin check (auto-unlocks if signed in as admin)
+  const toggleAutoClaimMode = () => {
+    setAutoClaimOnScan((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AUTO_CLAIM_PREF_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const persistQueue = useCallback((nextQueue: QueuedClaim[]) => {
+    setOfflineQueue(nextQueue);
+    try {
+      localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(nextQueue));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  // 🔄 Flush Offline Queue to Google Sheets whenever connection is online
+  const flushOfflineQueue = useCallback(async () => {
+    if (typeof window === "undefined" || !navigator.onLine) return;
+
+    let currentQueue: QueuedClaim[] = [];
+    try {
+      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+      currentQueue = raw ? JSON.parse(raw) : [];
+    } catch {
+      currentQueue = [];
+    }
+
+    if (currentQueue.length === 0) return;
+
+    setSyncingQueue(true);
+    const remaining: QueuedClaim[] = [];
+
+    for (const item of currentQueue) {
+      try {
+        const res = await fetch("/api/event-verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            rowIndex: item.rowIndex,
+            email: item.email,
+            name: item.name,
+          }),
+        });
+        if (!res.ok) {
+          remaining.push(item);
+        }
+      } catch {
+        remaining.push(item);
+      }
+    }
+
+    persistQueue(remaining);
+    setSyncingQueue(false);
+
+    if (remaining.length === 0 && currentQueue.length > 0) {
+      triggerStaffFeedback("success");
+      setFeedback({
+        type: "success",
+        text: `ซิงค์ข้อมูลที่บันทึกแบบออฟไลน์ทั้งหมด (${currentQueue.length} รายการ) เข้า Google Sheets สำเร็จแล้ว!`,
+      });
+    }
+  }, [persistQueue]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      flushOfflineQueue();
+    };
+    const handleOffline = () => setIsOnline(false);
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    flushOfflineQueue();
+
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [flushOfflineQueue]);
+
+  // Optional Google Admin check
   const adminEmails = (process.env.NEXT_PUBLIC_ADMIN_EMAIL || "")
     .split(",")
     .map((e) => e.trim().toLowerCase())
@@ -118,54 +301,174 @@ export default function EventCheckInAdminPage() {
     sessionStorage.removeItem(STAFF_SESSION_KEY);
     setStaffUnlocked(false);
     setAttendee(null);
+    setDuplicateMatches([]);
     setFeedback(null);
   };
 
-  // 🔍 Lookup Attendee by Email, Name, or Telephone Number
-  const lookupAttendee = useCallback(async (rawQuery: string) => {
-    const cleaned = rawQuery.trim();
-    if (!cleaned) return;
+  // ✅ Reusable Claim Execution (Used by both Manual Button & Auto-Claim on Scan)
+  const executeClaimForRecord = useCallback(
+    async (record: VerifiedAttendee, isAutoTriggered = false) => {
+      setClaiming(true);
+      setFeedback(null);
 
-    setLoadingLookup(true);
-    setFeedback(null);
-    setAttendee(null);
+      const queueForOfflineSync = () => {
+        const alreadyQueued = offlineQueue.some(
+          (q) => q.rowIndex === record.rowIndex
+        );
+        if (!alreadyQueued) {
+          const updated = [
+            ...offlineQueue,
+            {
+              rowIndex: record.rowIndex,
+              email: record.email,
+              name: record.name,
+              queuedAt: new Date().toISOString(),
+            },
+          ];
+          persistQueue(updated);
+        }
+        setAttendee({ ...record, status: "CLAIMED" });
+        triggerStaffFeedback("success");
+        setFeedback({
+          type: "warning",
+          text: `${isAutoTriggered ? "⚡ Auto-Claim: " : ""}บันทึกสิทธิ์ให้คุณ "${record.name}" ในคิวออฟไลน์แล้ว ระบบจะซิงค์ลง Sheets อัตโนมัติเมื่อออนไลน์`,
+        });
+      };
 
-    try {
-      const res = await fetch(
-        `/api/event-verify?query=${encodeURIComponent(cleaned)}`,
-        { cache: "no-store" }
-      );
-      const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to lookup attendee");
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        queueForOfflineSync();
+        setClaiming(false);
+        return;
       }
 
-      if (!data.found) {
+      try {
+        const res = await fetch("/api/event-verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            rowIndex: record.rowIndex,
+            email: record.email,
+            name: record.name,
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Failed to verify attendee");
+        }
+
+        setAttendee({ ...record, status: "CLAIMED" });
+        triggerStaffFeedback("success");
         setFeedback({
-          type: "error",
-          text: `ไม่พบข้อมูล "${cleaned}" ในระบบลงทะเบียน (ตรวจสอบอีเมล ชื่อ-นามสกุล หรือเบอร์โทรศัพท์อีกครั้ง)`,
+          type: "success",
+          text: `${isAutoTriggered ? "⚡ Auto-Claim สำเร็จ! " : ""}ยืนยันสิทธิ์ให้คุณ "${record.name}" เรียบร้อยแล้ว หน้าจอผู้เข้าร่วมเปลี่ยนเป็นสีเขียวทันที`,
+        });
+      } catch {
+        queueForOfflineSync();
+      } finally {
+        setClaiming(false);
+      }
+    },
+    [offlineQueue, persistQueue]
+  );
+
+  // Select a single attendee record (auto-claims if scanned & Auto-Claim is ON)
+  const selectAttendeeRecord = useCallback(
+    async (record: VerifiedAttendee, fromQrScan = false) => {
+      const isQueuedLocally = offlineQueue.some(
+        (q) => q.rowIndex === record.rowIndex
+      );
+      const effectiveStatus = isQueuedLocally ? "CLAIMED" : record.status;
+
+      setDuplicateMatches([]);
+      setAttendee({ ...record, status: effectiveStatus });
+
+      if (effectiveStatus === "CLAIMED") {
+        triggerStaffFeedback("warning");
+        setFeedback({
+          type: "warning",
+          text: `⚠️ คุณ "${record.name}" เคยยืนยันตัวตนและรับสิทธิ์ไปแล้ว`,
         });
         return;
       }
 
-      setAttendee({
-        found: true,
-        rowIndex: data.rowIndex,
-        checkinId: data.checkinId,
-        email: data.email || "N/A",
-        name: data.name || "N/A",
-        phone: data.phone || "N/A",
-        status: data.status || "NOT CLAIMED",
-      });
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "เกิดข้อผิดพลาดในการค้นหาข้อมูล";
-      setFeedback({ type: "error", text: message });
-    } finally {
-      setLoadingLookup(false);
-    }
-  }, []);
+      // ⚡ Auto-Claim immediately when triggered via QR scan and mode is enabled
+      if (fromQrScan && autoClaimOnScan) {
+        await executeClaimForRecord(record, true);
+      } else {
+        triggerStaffFeedback("found");
+      }
+    },
+    [offlineQueue, autoClaimOnScan, executeClaimForRecord]
+  );
+
+  // 🔍 Lookup Attendee(s) by Email, Name, or Telephone Number
+  const lookupAttendee = useCallback(
+    async (rawQuery: string, fromQrScan = false) => {
+      const cleaned = rawQuery.trim();
+      if (!cleaned) return;
+
+      setLoadingLookup(true);
+      setFeedback(null);
+      setAttendee(null);
+      setDuplicateMatches([]);
+
+      try {
+        const res = await fetch(
+          `/api/event-verify?query=${encodeURIComponent(cleaned)}`,
+          { cache: "no-store" }
+        );
+        const data = await res.json();
+
+        if (!res.ok) {
+          throw new Error(data.error || "Failed to lookup attendee");
+        }
+
+        if (!data.found) {
+          triggerStaffFeedback("error");
+          setFeedback({
+            type: "error",
+            text: `ไม่พบข้อมูล "${cleaned}" ในระบบลงทะเบียน (ตรวจสอบอีเมล ชื่อ-นามสกุล หรือเบอร์โทรศัพท์อีกครั้ง)`,
+          });
+          return;
+        }
+
+        const matches: VerifiedAttendee[] = Array.isArray(data.matches)
+          ? data.matches
+          : [
+              {
+                found: true,
+                rowIndex: data.rowIndex,
+                checkinId: data.checkinId,
+                email: data.email || "N/A",
+                name: data.name || "N/A",
+                phone: data.phone || "N/A",
+                status: data.status || "NOT CLAIMED",
+              },
+            ];
+
+        if (matches.length > 1) {
+          triggerStaffFeedback("warning");
+          setDuplicateMatches(matches);
+          setFeedback({
+            type: "warning",
+            text: `พบรายชื่อที่ตรงกัน ${matches.length} รายการ กรุณาเลือกผู้เข้าร่วมจากเบอร์โทรหรืออีเมลด้านล่าง`,
+          });
+          return;
+        }
+
+        await selectAttendeeRecord(matches[0], fromQrScan);
+      } catch (err: unknown) {
+        triggerStaffFeedback("error");
+        const message =
+          err instanceof Error ? err.message : "เกิดข้อผิดพลาดในการค้นหาข้อมูล";
+        setFeedback({ type: "error", text: message });
+      } finally {
+        setLoadingLookup(false);
+      }
+    },
+    [selectAttendeeRecord]
+  );
 
   // 📷 Start Camera & Trigger Browser Permission Prompt
   const startScanner = useCallback(async () => {
@@ -181,7 +484,6 @@ export default function EventCheckInAdminPage() {
     try {
       await stopScanner();
 
-      // Explicitly request camera access first to trigger browser permission popup
       const cameras = await Html5Qrcode.getCameras();
       if (!cameras || cameras.length === 0) {
         setCameraError("ไม่พบกล้องบนอุปกรณ์นี้");
@@ -198,7 +500,6 @@ export default function EventCheckInAdminPage() {
           const scannedValue = decodedText.trim();
           if (!scannedValue) return;
 
-          // Debounce identical scans within 3 seconds
           const now = Date.now();
           if (
             lastScannedRef.current.text === scannedValue &&
@@ -209,7 +510,7 @@ export default function EventCheckInAdminPage() {
           lastScannedRef.current = { text: scannedValue, time: now };
 
           setManualQuery(scannedValue);
-          lookupAttendee(scannedValue);
+          lookupAttendee(scannedValue, true);
         },
         () => {
           // Ignore continuous frame scan misses
@@ -233,7 +534,6 @@ export default function EventCheckInAdminPage() {
     }
   }, [lookupAttendee, stopScanner]);
 
-  // Auto-start camera once unlocked & clean up on unmount
   useEffect(() => {
     if (!hasAccess) return;
     const timer = setTimeout(() => {
@@ -246,58 +546,28 @@ export default function EventCheckInAdminPage() {
     };
   }, [hasAccess, startScanner, stopScanner]);
 
-  // ✅ Confirm Check-In / Mark as CLAIMED
+  // Manual Confirm Button Handler
   const handleConfirmVerify = async () => {
     if (!attendee || claiming) return;
-
-    setClaiming(true);
-    setFeedback(null);
-
-    try {
-      const res = await fetch("/api/event-verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          rowIndex: attendee.rowIndex,
-          email: attendee.email,
-          name: attendee.name,
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to verify attendee");
-      }
-
-      setAttendee((prev) => (prev ? { ...prev, status: "CLAIMED" } : null));
-      setFeedback({
-        type: "success",
-        text: `ยืนยันสิทธิ์ให้คุณ "${attendee.name}" สำเร็จ! หน้าจอผู้เข้าร่วมเปลี่ยนเป็นสีเขียวแล้ว`,
-      });
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "เกิดข้อผิดพลาดในการยืนยันสิทธิ์";
-      setFeedback({ type: "error", text: message });
-    } finally {
-      setClaiming(false);
-    }
+    await executeClaimForRecord(attendee, false);
   };
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualQuery.trim()) return;
-    lookupAttendee(manualQuery);
+    lookupAttendee(manualQuery, false);
   };
 
   const handleReset = () => {
     setManualQuery("");
     setAttendee(null);
+    setDuplicateMatches([]);
     setFeedback(null);
     lastScannedRef.current = { text: "", time: 0 };
   };
 
   // ============================================================================
-  // 🔐 STAFF PASSWORD GATE (No Google Sign-In Required)
+  // 🔐 STAFF PASSWORD GATE
   // ============================================================================
   if (!hasAccess) {
     return (
@@ -348,7 +618,6 @@ export default function EventCheckInAdminPage() {
             </button>
           </form>
 
-          {/* Optional Google Admin Sign-In */}
           <div className="relative my-6">
             <div className="absolute inset-0 flex items-center">
               <div className="w-full border-t border-white/15" />
@@ -376,6 +645,34 @@ export default function EventCheckInAdminPage() {
   return (
     <main className="min-h-screen bg-gray-900 text-white py-8 px-4">
       <div className="max-w-xl mx-auto space-y-6">
+        {/* Offline / Pending Sync Status Banner */}
+        {(!isOnline || offlineQueue.length > 0) && (
+          <div className="p-3.5 rounded-2xl bg-amber-500/20 border border-amber-400/50 text-amber-200 text-xs flex items-center justify-between gap-3">
+            <div>
+              <p className="font-bold">
+                {!isOnline
+                  ? "📡 โหมดออฟไลน์ (ไม่มีสัญญาณอินเทอร์เน็ต)"
+                  : `⏳ มีรายการรอซิงค์ ${offlineQueue.length} รายการ`}
+              </p>
+              <p className="text-amber-300/80 mt-0.5">
+                {offlineQueue.length > 0
+                  ? `บันทึกคิวไว้ในเครื่องแล้ว ${offlineQueue.length} คน`
+                  : "สามารถสแกนและกดยืนยันสิทธิ์ต่อได้ ระบบจะซิงค์ให้อัตโนมัติเมื่อออนไลน์"}
+              </p>
+            </div>
+            {isOnline && offlineQueue.length > 0 && (
+              <button
+                type="button"
+                onClick={flushOfflineQueue}
+                disabled={syncingQueue}
+                className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-gray-950 font-bold whitespace-nowrap cursor-pointer"
+              >
+                {syncingQueue ? "กำลังซิงค์..." : "ซิงค์ทันที"}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Header */}
         <div className="text-center relative">
           <span className="inline-block px-3.5 py-1 rounded-full bg-red-600/20 border border-red-500/40 text-red-400 text-xs font-bold uppercase tracking-widest mb-2">
@@ -397,6 +694,47 @@ export default function EventCheckInAdminPage() {
               ล็อกหน้าจอเจ้าหน้าที่ (Lock)
             </button>
           )}
+        </div>
+
+        {/* ⚡ Auto-Claim on Scan Mode Toggle Card */}
+        <div className="bg-black/40 border border-white/15 rounded-2xl p-4 flex items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-white">
+                ⚡ Auto-Claim on Scan
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                  autoClaimOnScan
+                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                    : "bg-gray-700 text-gray-300"
+                }`}
+              >
+                {autoClaimOnScan ? "ON" : "OFF"}
+              </span>
+            </div>
+            <p className="text-xs text-gray-400 mt-0.5">
+              {autoClaimOnScan
+                ? "สแกน QR Code ปุ๊บ ยืนยันสิทธิ์ (CLAIMED) อัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
+                : "สแกนแล้วแสดงข้อมูลให้เจ้าหน้าที่ตรวจสอบก่อนกดปุ่มยืนยันสิทธิ์"}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoClaimOnScan}
+            onClick={toggleAutoClaimMode}
+            className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+              autoClaimOnScan ? "bg-emerald-500" : "bg-gray-700"
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                autoClaimOnScan ? "translate-x-5" : "translate-x-0"
+              }`}
+            />
+          </button>
         </div>
 
         {/* QR Scanner Card */}
@@ -442,7 +780,10 @@ export default function EventCheckInAdminPage() {
             🔍 ค้นหาข้อมูลด้วยตนเอง (อีเมล / ชื่อ / เบอร์โทร)
           </h2>
 
-          <form onSubmit={handleManualSubmit} className="flex flex-col sm:flex-row gap-3">
+          <form
+            onSubmit={handleManualSubmit}
+            className="flex flex-col sm:flex-row gap-3"
+          >
             <input
               type="text"
               value={manualQuery}
@@ -469,10 +810,50 @@ export default function EventCheckInAdminPage() {
                 ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
                 : feedback.type === "error"
                   ? "bg-red-500/15 border-red-500/40 text-red-200"
-                  : "bg-blue-500/15 border-blue-500/40 text-blue-200"
+                  : "bg-amber-500/15 border-amber-500/40 text-amber-200"
             }`}
           >
             {feedback.text}
+          </div>
+        )}
+
+        {/* 👥 Duplicate Name Disambiguation Picker */}
+        {duplicateMatches.length > 1 && (
+          <div className="bg-white/10 backdrop-blur-lg border border-amber-400/40 rounded-3xl p-5 shadow-2xl space-y-3">
+            <p className="text-xs font-bold uppercase tracking-wider text-amber-300">
+              เลือกรายชื่อที่ตรงกับผู้เข้าร่วมงาน ({duplicateMatches.length} คน)
+            </p>
+            <div className="space-y-2">
+              {duplicateMatches.map((match) => (
+                <button
+                  key={`${match.rowIndex}-${match.email}`}
+                  type="button"
+                  onClick={() => selectAttendeeRecord(match, false)}
+                  className="w-full text-left p-3.5 rounded-2xl bg-black/40 hover:bg-white/15 border border-white/10 transition-all flex items-center justify-between gap-3 cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <p className="font-bold text-white truncate">
+                      {match.name}{" "}
+                      <span className="text-xs text-gray-400 font-normal">
+                        (Row #{match.rowIndex})
+                      </span>
+                    </p>
+                    <p className="text-xs text-gray-300 font-mono truncate">
+                      📞 {match.phone} • ✉️ {match.email}
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase shrink-0 ${
+                      match.status === "CLAIMED"
+                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                        : "bg-amber-500/20 text-amber-300 border border-amber-400/40"
+                    }`}
+                  >
+                    {match.status}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 

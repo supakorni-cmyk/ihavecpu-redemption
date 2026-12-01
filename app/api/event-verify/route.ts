@@ -4,8 +4,39 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/firebase";
 import { doc, setDoc } from "firebase/firestore";
 
-const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
+const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID;
 const TARGET_GID = 1030331899;
+
+// 🔁 Exponential backoff wrapper for Google Sheets 429 rate-limits / transient 503s
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      attempt++;
+      const status =
+        typeof err === "object" && err !== null && "code" in err
+          ? Number((err as { code?: number | string }).code)
+          : undefined;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isRetryable =
+        status === 429 ||
+        status === 503 ||
+        status === 500 ||
+        msg.includes("Quota exceeded") ||
+        msg.includes("Rate Limit") ||
+        msg.includes("ECONNRESET");
+
+      if (!isRetryable || attempt >= maxRetries) {
+        throw err;
+      }
+
+      const delayMs = 400 * Math.pow(2, attempt - 1) + Math.random() * 200;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
 
 async function getSheetsInstance() {
   const formatPrivateKey = (key: string | undefined) => {
@@ -39,10 +70,12 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
     throw new Error("Missing GOOGLE_SHEET_ID environment variable");
   }
 
-  const meta = await sheets.spreadsheets.get({
-    spreadsheetId: SPREADSHEET_ID,
-    fields: "sheets.properties(sheetId,title)",
-  });
+  const meta = await withRetry(() =>
+    sheets.spreadsheets.get({
+      spreadsheetId: SPREADSHEET_ID,
+      fields: "sheets.properties(sheetId,title)",
+    })
+  );
 
   const allSheets = meta.data.sheets || [];
   const matchedSheet =
@@ -56,7 +89,6 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   return title;
 }
 
-// Auto-detect Name, Phone, and Status columns from header row
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
@@ -81,25 +113,23 @@ function detectColumnIndexes(headers: string[]) {
   );
 
   return {
-    nameCol: nameIdx !== -1 ? nameIdx : 1,       // Fallback: Column B
-    phoneCol: phoneIdx !== -1 ? phoneIdx : 3,    // Fallback: Column D
-    statusCol: statusIdx !== -1 ? statusIdx : 10, // Fallback: Column K
+    nameCol: nameIdx !== -1 ? nameIdx : 1,
+    phoneCol: phoneIdx !== -1 ? phoneIdx : 3,
+    statusCol: statusIdx !== -1 ? statusIdx : 10,
   };
 }
 
-// Normalize Thai/International phone numbers to digits starting with 0 (e.g., "0812345678")
 function normalizePhone(raw: string): string {
   let digits = raw.replace(/\D/g, "");
   if (digits.startsWith("66") && digits.length >= 11) {
     digits = "0" + digits.slice(2);
   } else if (digits.length === 9 && !digits.startsWith("0")) {
-    // Handle Google Sheets stripping leading zero from numeric phone numbers
     digits = "0" + digits;
   }
   return digits;
 }
 
-// 🔍 LOOKUP ATTENDEE BY EMAIL, NAME, OR PHONE NUMBER
+// 🔍 LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
@@ -126,15 +156,27 @@ export async function GET(req: Request) {
     const sheets = await getSheetsInstance();
     const sheetTitle = await resolveSheetTitle(sheets);
 
-    const response = await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A1:Z`,
-    });
+    const response = await withRetry(() =>
+      sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `'${sheetTitle}'!A1:Z`,
+      })
+    );
 
     const allRows = response.data.values || [];
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
     const { nameCol, phoneCol, statusCol } = detectColumnIndexes(headers);
+
+    const matches: Array<{
+      found: boolean;
+      rowIndex: number;
+      checkinId: string;
+      email: string;
+      name: string;
+      phone: string;
+      status: string;
+    }> = [];
 
     for (let i = 0; i < dataRows.length; i++) {
       const row = dataRows[i] || [];
@@ -150,10 +192,8 @@ export async function GET(req: Request) {
       let isMatch = false;
 
       if (rawQuery.includes("@")) {
-        // 1. Exact Email Match
         isMatch = rowEmail === normalizedText;
       } else if (isPhoneSearch) {
-        // 2. Normalized Phone Match (checks detected phone column + any phone-like cell)
         isMatch =
           (rowPhoneNormalized.length >= 9 &&
             rowPhoneNormalized === normalizedQueryPhone) ||
@@ -166,7 +206,6 @@ export async function GET(req: Request) {
             );
           });
       } else {
-        // 3. Name Match (exact or substring match on full name)
         const normalizedRowName = rowName.toLowerCase().replace(/\s+/g, " ");
         isMatch =
           normalizedRowName.length > 0 &&
@@ -176,7 +215,7 @@ export async function GET(req: Request) {
 
       if (isMatch) {
         const rowIndex = i + 2;
-        return NextResponse.json({
+        matches.push({
           found: true,
           rowIndex,
           checkinId: rowEmail || `row-${rowIndex}`,
@@ -185,12 +224,26 @@ export async function GET(req: Request) {
           phone: rowPhoneRaw || "N/A",
           status: row[statusCol] || "NOT CLAIMED",
         });
+
+        // Stop early on exact email/phone match or after 10 name candidates
+        if (rawQuery.includes("@") || isPhoneSearch || matches.length >= 10) {
+          break;
+        }
       }
     }
 
+    if (matches.length === 0) {
+      return NextResponse.json({
+        found: false,
+        matches: [],
+        message: "User registration not found.",
+      });
+    }
+
+    // Return primary match at top-level for backwards compatibility + full matches list
     return NextResponse.json({
-      found: false,
-      message: "User registration not found.",
+      ...matches[0],
+      matches,
     });
   } catch (error: unknown) {
     console.error("Event Lookup Error:", error);
@@ -219,14 +272,18 @@ export async function POST(req: Request) {
     const sheetTitle = await resolveSheetTitle(sheets);
 
     const [headerRes, rowRes] = await Promise.all([
-      sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID,
-        range: `'${sheetTitle}'!A1:Z1`,
-      }),
-      sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID,
-        range: `'${sheetTitle}'!A${rowIndex}:Z${rowIndex}`,
-      }),
+      withRetry(() =>
+        sheets.spreadsheets.values.get({
+          spreadsheetId: SPREADSHEET_ID,
+          range: `'${sheetTitle}'!A1:Z1`,
+        })
+      ),
+      withRetry(() =>
+        sheets.spreadsheets.values.get({
+          spreadsheetId: SPREADSHEET_ID,
+          range: `'${sheetTitle}'!A${rowIndex}:Z${rowIndex}`,
+        })
+      ),
     ]);
 
     const headers = headerRes.data.values?.[0] || [];
@@ -245,17 +302,19 @@ export async function POST(req: Request) {
         targetRow[nameCol] || targetRow[1] || targetRow[2] || "Attendee";
     }
 
-    // 1. Update Google Sheets
-    await sheets.spreadsheets.values.update({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!${statusColLetter}${rowIndex}`,
-      valueInputOption: "USER_ENTERED",
-      requestBody: {
-        values: [["CLAIMED"]],
-      },
-    });
+    // 1. Update Google Sheets with automatic retry protection
+    await withRetry(() =>
+      sheets.spreadsheets.values.update({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `'${sheetTitle}'!${statusColLetter}${rowIndex}`,
+        valueInputOption: "USER_ENTERED",
+        requestBody: {
+          values: [["CLAIMED"]],
+        },
+      })
+    );
 
-    // 2. Push real-time update to Firestore using checkinId (email or row fallback)
+    // 2. Push real-time update to Firestore
     const checkinId =
       resolvedEmail && resolvedEmail !== "N/A"
         ? resolvedEmail.toLowerCase().trim()
