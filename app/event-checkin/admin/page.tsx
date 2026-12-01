@@ -25,16 +25,40 @@ const STAFF_SESSION_KEY = "ihavecpu_staff_verified";
 const OFFLINE_QUEUE_KEY = "ihavecpu_offline_claim_queue";
 const AUTO_CLAIM_PREF_KEY = "ihavecpu_auto_claim_mode";
 
-// 🔊 Web Audio API Chimes + Haptic Vibration
-function triggerStaffFeedback(
+// 🔊 Persistent AudioContext unlocked on user gesture so mobile browsers never mute async scan chimes
+let sharedAudioCtx: AudioContext | null = null;
+
+function unlockAudioContext() {
+  if (typeof window === "undefined") return null;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === "suspended") {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+async function triggerStaffFeedback(
   kind: "found" | "success" | "warning" | "error"
 ) {
   if (typeof window === "undefined") return;
 
+  // 1. Haptic Vibration
   if ("vibrate" in navigator) {
     try {
       if (kind === "found") navigator.vibrate(120);
-      else if (kind === "success") navigator.vibrate(220);
+      else if (kind === "success") navigator.vibrate([150, 60, 220]);
       else if (kind === "warning") navigator.vibrate([120, 80, 120]);
       else if (kind === "error") navigator.vibrate([250, 100, 250]);
     } catch {
@@ -42,14 +66,15 @@ function triggerStaffFeedback(
     }
   }
 
+  // 2. Resume & Play via Shared AudioContext
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return;
+    const ctx = unlockAudioContext();
+    if (!ctx) return;
 
-    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+
     const playTone = (
       freq: number,
       startOffset: number,
@@ -60,7 +85,7 @@ function triggerStaffFeedback(
       const gain = ctx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
-      gain.gain.setValueAtTime(0.18, ctx.currentTime + startOffset);
+      gain.gain.setValueAtTime(0.35, ctx.currentTime + startOffset);
       gain.gain.exponentialRampToValueAtTime(
         0.001,
         ctx.currentTime + startOffset + duration
@@ -72,18 +97,18 @@ function triggerStaffFeedback(
     };
 
     if (kind === "found") {
-      playTone(880, 0, 0.14);
+      playTone(880, 0, 0.16);
     } else if (kind === "success") {
-      playTone(660, 0, 0.12);
-      playTone(1046.5, 0.13, 0.22);
+      playTone(659.25, 0, 0.13); // E5
+      playTone(1046.5, 0.14, 0.26); // C6
     } else if (kind === "warning") {
-      playTone(440, 0, 0.14, "triangle");
-      playTone(440, 0.18, 0.14, "triangle");
+      playTone(440, 0, 0.15, "triangle");
+      playTone(440, 0.19, 0.15, "triangle");
     } else if (kind === "error") {
-      playTone(220, 0, 0.28, "sawtooth");
+      playTone(220, 0, 0.3, "sawtooth");
     }
   } catch {
-    // Ignore audio autoplay restrictions
+    // Ignore blocked audio contexts
   }
 }
 
@@ -96,7 +121,7 @@ export default function EventCheckInAdminPage() {
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // ⚡ Auto-Claim on Scan Toggle State (Enabled by default for fast queue flow)
+  // ⚡ Auto-Claim on Scan Toggle State
   const [autoClaimOnScan, setAutoClaimOnScan] = useState(true);
 
   const [manualQuery, setManualQuery] = useState("");
@@ -109,6 +134,13 @@ export default function EventCheckInAdminPage() {
   const [feedback, setFeedback] = useState<{
     type: "success" | "error" | "warning";
     text: string;
+  } | null>(null);
+
+  // 🎉 Verification Completed Modal State
+  const [completedModalData, setCompletedModalData] = useState<{
+    attendee: VerifiedAttendee;
+    isOfflineQueued: boolean;
+    verifiedAt: string;
   } | null>(null);
 
   // 📡 Offline Queue & Network Status State
@@ -124,6 +156,23 @@ export default function EventCheckInAdminPage() {
     text: "",
     time: 0,
   });
+
+  // Unlock AudioContext on first touch/click anywhere on the page
+  useEffect(() => {
+    const handleFirstInteraction = () => {
+      unlockAudioContext();
+    };
+    window.addEventListener("pointerdown", handleFirstInteraction, {
+      passive: true,
+    });
+    window.addEventListener("touchstart", handleFirstInteraction, {
+      passive: true,
+    });
+    return () => {
+      window.removeEventListener("pointerdown", handleFirstInteraction);
+      window.removeEventListener("touchstart", handleFirstInteraction);
+    };
+  }, []);
 
   // Restore staff password unlock, Auto-Claim preference & offline queue
   useEffect(() => {
@@ -150,6 +199,7 @@ export default function EventCheckInAdminPage() {
   }, []);
 
   const toggleAutoClaimMode = () => {
+    unlockAudioContext();
     setAutoClaimOnScan((prev) => {
       const next = !prev;
       try {
@@ -252,6 +302,7 @@ export default function EventCheckInAdminPage() {
   // 🔑 Verify Staff Event Password
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    unlockAudioContext();
     if (!passwordInput.trim()) return;
 
     setAuthLoading(true);
@@ -272,7 +323,9 @@ export default function EventCheckInAdminPage() {
       sessionStorage.setItem(STAFF_SESSION_KEY, "true");
       setStaffUnlocked(true);
       setPasswordInput("");
+      triggerStaffFeedback("found");
     } catch (err: unknown) {
+      triggerStaffFeedback("error");
       const message =
         err instanceof Error ? err.message : "ไม่สามารถเข้าสู่ระบบได้";
       setAuthError(message);
@@ -302,10 +355,11 @@ export default function EventCheckInAdminPage() {
     setStaffUnlocked(false);
     setAttendee(null);
     setDuplicateMatches([]);
+    setCompletedModalData(null);
     setFeedback(null);
   };
 
-  // ✅ Reusable Claim Execution (Used by both Manual Button & Auto-Claim on Scan)
+  // ✅ Execute Claim & Open Verification Completed Modal
   const executeClaimForRecord = useCallback(
     async (record: VerifiedAttendee, isAutoTriggered = false) => {
       setClaiming(true);
@@ -327,12 +381,14 @@ export default function EventCheckInAdminPage() {
           ];
           persistQueue(updated);
         }
-        setAttendee({ ...record, status: "CLAIMED" });
-        triggerStaffFeedback("success");
-        setFeedback({
-          type: "warning",
-          text: `${isAutoTriggered ? "⚡ Auto-Claim: " : ""}บันทึกสิทธิ์ให้คุณ "${record.name}" ในคิวออฟไลน์แล้ว ระบบจะซิงค์ลง Sheets อัตโนมัติเมื่อออนไลน์`,
+        const claimedRecord = { ...record, status: "CLAIMED" };
+        setAttendee(claimedRecord);
+        setCompletedModalData({
+          attendee: claimedRecord,
+          isOfflineQueued: true,
+          verifiedAt: new Date().toISOString(),
         });
+        triggerStaffFeedback("success");
       };
 
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -357,11 +413,17 @@ export default function EventCheckInAdminPage() {
           throw new Error(data.error || "Failed to verify attendee");
         }
 
-        setAttendee({ ...record, status: "CLAIMED" });
+        const claimedRecord = { ...record, status: "CLAIMED" };
+        setAttendee(claimedRecord);
+        setCompletedModalData({
+          attendee: claimedRecord,
+          isOfflineQueued: false,
+          verifiedAt: new Date().toISOString(),
+        });
         triggerStaffFeedback("success");
         setFeedback({
           type: "success",
-          text: `${isAutoTriggered ? "⚡ Auto-Claim สำเร็จ! " : ""}ยืนยันสิทธิ์ให้คุณ "${record.name}" เรียบร้อยแล้ว หน้าจอผู้เข้าร่วมเปลี่ยนเป็นสีเขียวทันที`,
+          text: `${isAutoTriggered ? "⚡ Auto-Claim สำเร็จ! " : ""}ยืนยันสิทธิ์ให้คุณ "${record.name}" เรียบร้อยแล้ว`,
         });
       } catch {
         queueForOfflineSync();
@@ -372,7 +434,7 @@ export default function EventCheckInAdminPage() {
     [offlineQueue, persistQueue]
   );
 
-  // Select a single attendee record (auto-claims if scanned & Auto-Claim is ON)
+  // Select a single attendee record
   const selectAttendeeRecord = useCallback(
     async (record: VerifiedAttendee, fromQrScan = false) => {
       const isQueuedLocally = offlineQueue.some(
@@ -392,7 +454,6 @@ export default function EventCheckInAdminPage() {
         return;
       }
 
-      // ⚡ Auto-Claim immediately when triggered via QR scan and mode is enabled
       if (fromQrScan && autoClaimOnScan) {
         await executeClaimForRecord(record, true);
       } else {
@@ -472,6 +533,7 @@ export default function EventCheckInAdminPage() {
 
   // 📷 Start Camera & Trigger Browser Permission Prompt
   const startScanner = useCallback(async () => {
+    unlockAudioContext();
     setCameraError(null);
 
     if (typeof window !== "undefined" && !window.isSecureContext) {
@@ -500,6 +562,7 @@ export default function EventCheckInAdminPage() {
           const scannedValue = decodedText.trim();
           if (!scannedValue) return;
 
+          // Ignore scans while modal is open or within 3 seconds of identical code
           const now = Date.now();
           if (
             lastScannedRef.current.text === scannedValue &&
@@ -546,19 +609,32 @@ export default function EventCheckInAdminPage() {
     };
   }, [hasAccess, startScanner, stopScanner]);
 
-  // Manual Confirm Button Handler
   const handleConfirmVerify = async () => {
+    unlockAudioContext();
     if (!attendee || claiming) return;
     await executeClaimForRecord(attendee, false);
   };
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    unlockAudioContext();
     if (!manualQuery.trim()) return;
     lookupAttendee(manualQuery, false);
   };
 
+  const handleCloseCompletedModal = () => {
+    unlockAudioContext();
+    setCompletedModalData(null);
+    setManualQuery("");
+    setAttendee(null);
+    setDuplicateMatches([]);
+    setFeedback(null);
+    lastScannedRef.current = { text: "", time: 0 };
+  };
+
   const handleReset = () => {
+    unlockAudioContext();
+    setCompletedModalData(null);
     setManualQuery("");
     setAttendee(null);
     setDuplicateMatches([]);
@@ -643,7 +719,100 @@ export default function EventCheckInAdminPage() {
   // 📷 STAFF SCANNER & VERIFICATION DASHBOARD
   // ============================================================================
   return (
-    <main className="min-h-screen bg-gray-900 text-white py-8 px-4">
+    <main className="min-h-screen bg-gray-900 text-white py-8 px-4 relative">
+      {/* ========================================================================
+          🎉 VERIFICATION COMPLETED MODAL
+      ======================================================================== */}
+      {completedModalData && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-gradient-to-b from-emerald-950 via-gray-900 to-gray-950 border-2 border-emerald-400/60 rounded-3xl p-7 shadow-[0_0_50px_rgba(16,185,129,0.4)] text-center space-y-5">
+            {/* Success Check Icon */}
+            <div className="w-20 h-20 bg-emerald-500 rounded-full flex items-center justify-center mx-auto shadow-[0_0_30px_rgba(16,185,129,0.7)]">
+              <svg
+                className="w-11 h-11 text-white"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={3}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M5 13l4 4L19 7"
+                />
+              </svg>
+            </div>
+
+            <div>
+              <span className="inline-block px-3.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-xs font-extrabold uppercase tracking-widest mb-2">
+                Verification Completed
+              </span>
+              <h2 className="text-2xl font-extrabold text-white">
+                ยืนยันสิทธิ์สำเร็จ!
+              </h2>
+              <p className="text-xs text-gray-400 mt-1">
+                Row #{completedModalData.attendee.rowIndex} •{" "}
+                {new Date(completedModalData.verifiedAt).toLocaleTimeString(
+                  "th-TH",
+                  { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+                )}
+              </p>
+            </div>
+
+            {/* Verified Attendee Details (Name, Tel, Email) */}
+            <div className="bg-black/50 border border-white/15 rounded-2xl p-4 text-left space-y-3">
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-gray-400">
+                  ชื่อ-นามสกุล (Name)
+                </p>
+                <p className="text-xl font-extrabold text-white mt-0.5">
+                  {completedModalData.attendee.name}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 pt-2 border-t border-white/10">
+                <div>
+                  <p className="text-[11px] uppercase tracking-wider text-gray-400">
+                    เบอร์โทรศัพท์ (Tel)
+                  </p>
+                  <p className="text-base font-mono font-bold text-emerald-300">
+                    {completedModalData.attendee.phone}
+                  </p>
+                </div>
+
+                <div>
+                  <p className="text-[11px] uppercase tracking-wider text-gray-400">
+                    อีเมล (Email)
+                  </p>
+                  <p className="text-sm font-mono text-gray-200 break-all">
+                    {completedModalData.attendee.email}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {completedModalData.isOfflineQueued && (
+              <p className="text-xs text-amber-300 bg-amber-500/15 border border-amber-400/30 rounded-xl p-2.5">
+                📡 บันทึกในคิวออฟไลน์แล้ว จะซิงค์เข้า Google Sheets อัตโนมัติเมื่อออนไลน์
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={handleCloseCompletedModal}
+              autoFocus
+              className="w-full py-4 px-6 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-extrabold text-lg shadow-lg transition-all cursor-pointer"
+            >
+              ปิดหน้าต่าง / สแกนคนถัดไป (Close)
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="max-w-xl mx-auto space-y-6">
         {/* Offline / Pending Sync Status Banner */}
         {(!isOnline || offlineQueue.length > 0) && (
@@ -685,15 +854,25 @@ export default function EventCheckInAdminPage() {
             สแกน QR Code หรือค้นหาด้วย อีเมล / ชื่อ-นามสกุล / เบอร์โทรศัพท์
           </p>
 
-          {staffUnlocked && !isGoogleAdmin && (
+          <div className="mt-2 flex items-center justify-center gap-4">
             <button
               type="button"
-              onClick={handleStaffLogout}
-              className="mt-2 text-xs text-gray-400 hover:text-red-400 underline transition-colors"
+              onClick={() => triggerStaffFeedback("success")}
+              className="text-xs text-emerald-400 hover:text-emerald-300 underline transition-colors cursor-pointer"
             >
-              ล็อกหน้าจอเจ้าหน้าที่ (Lock)
+              🔊 ทดสอบเสียงแจ้งเตือน ปิ๊ปๆๆ
             </button>
-          )}
+
+            {staffUnlocked && !isGoogleAdmin && (
+              <button
+                type="button"
+                onClick={handleStaffLogout}
+                className="text-xs text-gray-400 hover:text-red-400 underline transition-colors cursor-pointer"
+              >
+                ล็อกหน้าจอเจ้าหน้าที่ (Lock)
+              </button>
+            )}
+          </div>
         </div>
 
         {/* ⚡ Auto-Claim on Scan Mode Toggle Card */}
@@ -715,7 +894,7 @@ export default function EventCheckInAdminPage() {
             </div>
             <p className="text-xs text-gray-400 mt-0.5">
               {autoClaimOnScan
-                ? "สแกน QR Code ปุ๊บ ยืนยันสิทธิ์ (CLAIMED) อัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
+                ? "สแกน QR Code ปุ๊บๆ ยืนยันสิทธิ์ (CLAIMED) ปั๊บๆ แบบอัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
                 : "สแกนแล้วแสดงข้อมูลให้เจ้าหน้าที่ตรวจสอบก่อนกดปุ่มยืนยันสิทธิ์"}
             </p>
           </div>
@@ -857,8 +1036,8 @@ export default function EventCheckInAdminPage() {
           </div>
         )}
 
-        {/* Attendee Verification Result Card */}
-        {attendee && attendee.found && (
+        {/* Attendee Verification Result Card (shown when Auto-Claim is OFF or already CLAIMED) */}
+        {attendee && attendee.found && !completedModalData && (
           <div className="bg-white/10 backdrop-blur-lg border border-white/20 rounded-3xl p-6 shadow-2xl space-y-5">
             <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-4">
               <div>
