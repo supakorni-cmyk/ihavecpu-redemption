@@ -25,31 +25,141 @@ const STAFF_SESSION_KEY = "ihavecpu_staff_verified";
 const OFFLINE_QUEUE_KEY = "ihavecpu_offline_claim_queue";
 const AUTO_CLAIM_PREF_KEY = "ihavecpu_auto_claim_mode";
 
-// 🔊 Persistent AudioContext unlocked on user gesture so mobile browsers never mute async scan chimes
-let sharedAudioCtx: AudioContext | null = null;
+// 🔊 Generate real WAV audio data-URIs so HTML5 <audio> plays over the Media channel
+// (Works reliably on iOS Safari & Android Chrome even when ringer silent switch is ON)
+function createWavDataUri(
+  notes: Array<{ freq: number; durationMs: number; volume?: number }>
+): string {
+  const sampleRate = 22050;
+  const samplesList: number[] = [];
 
-function unlockAudioContext() {
-  if (typeof window === "undefined") return null;
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return null;
-
-    if (!sharedAudioCtx) {
-      sharedAudioCtx = new AudioCtx();
+  for (const note of notes) {
+    const numSamples = Math.floor((sampleRate * note.durationMs) / 1000);
+    const vol = note.volume ?? 0.6;
+    for (let i = 0; i < numSamples; i++) {
+      const t = i / sampleRate;
+      // Smooth attack & decay envelope to prevent speaker clicks
+      const attack = Math.min(1, i / (sampleRate * 0.01));
+      const release = Math.min(1, (numSamples - i) / (sampleRate * 0.02));
+      const envelope = attack * release;
+      const sample =
+        note.freq > 0
+          ? Math.sin(2 * Math.PI * note.freq * t) * vol * envelope
+          : 0;
+      samplesList.push(sample);
     }
-    if (sharedAudioCtx.state === "suspended") {
-      sharedAudioCtx.resume().catch(() => {});
-    }
-    return sharedAudioCtx;
-  } catch {
-    return null;
   }
+
+  const numSamples = samplesList.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, "RIFF");
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeString(8, "WAVE");
+  writeString(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, "data");
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, samplesList[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
 }
 
-async function triggerStaffFeedback(
+// Pre-built sound clips cached once on client
+let soundCache: Record<
+  "found" | "success" | "warning" | "error",
+  HTMLAudioElement
+> | null = null;
+
+function getSoundClips() {
+  if (typeof window === "undefined") return null;
+  if (!soundCache) {
+    const foundAudio = new Audio(
+      createWavDataUri([{ freq: 880, durationMs: 140, volume: 0.7 }])
+    );
+    const successAudio = new Audio(
+      createWavDataUri([
+        { freq: 659.25, durationMs: 110, volume: 0.75 }, // E5
+        { freq: 0, durationMs: 30 },
+        { freq: 1046.5, durationMs: 220, volume: 0.85 }, // C6
+      ])
+    );
+    const warningAudio = new Audio(
+      createWavDataUri([
+        { freq: 440, durationMs: 130, volume: 0.75 },
+        { freq: 0, durationMs: 60 },
+        { freq: 440, durationMs: 130, volume: 0.75 },
+      ])
+    );
+    const errorAudio = new Audio(
+      createWavDataUri([{ freq: 220, durationMs: 300, volume: 0.75 }])
+    );
+
+    foundAudio.preload = "auto";
+    successAudio.preload = "auto";
+    warningAudio.preload = "auto";
+    errorAudio.preload = "auto";
+
+    soundCache = {
+      found: foundAudio,
+      success: successAudio,
+      warning: warningAudio,
+      error: errorAudio,
+    };
+  }
+  return soundCache;
+}
+
+// Unlock HTML5 audio elements during first user tap so async scans play out loud
+let audioUnlocked = false;
+function unlockMediaAudio() {
+  if (audioUnlocked || typeof window === "undefined") return;
+  const clips = getSoundClips();
+  if (!clips) return;
+
+  audioUnlocked = true;
+  Object.values(clips).forEach((clip) => {
+    const origVol = clip.volume;
+    clip.volume = 0;
+    clip
+      .play()
+      .then(() => {
+        clip.pause();
+        clip.currentTime = 0;
+        clip.volume = origVol;
+      })
+      .catch(() => {
+        clip.volume = origVol;
+        audioUnlocked = false;
+      });
+  });
+}
+
+function triggerStaffFeedback(
   kind: "found" | "success" | "warning" | "error"
 ) {
   if (typeof window === "undefined") return;
@@ -66,49 +176,17 @@ async function triggerStaffFeedback(
     }
   }
 
-  // 2. Resume & Play via Shared AudioContext
+  // 2. Play HTML5 <audio> WAV clip
   try {
-    const ctx = unlockAudioContext();
-    if (!ctx) return;
-
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-    }
-
-    const playTone = (
-      freq: number,
-      startOffset: number,
-      duration: number,
-      type: OscillatorType = "sine"
-    ) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffset);
-      gain.gain.setValueAtTime(0.35, ctx.currentTime + startOffset);
-      gain.gain.exponentialRampToValueAtTime(
-        0.001,
-        ctx.currentTime + startOffset + duration
-      );
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(ctx.currentTime + startOffset);
-      osc.stop(ctx.currentTime + startOffset + duration);
-    };
-
-    if (kind === "found") {
-      playTone(880, 0, 0.16);
-    } else if (kind === "success") {
-      playTone(659.25, 0, 0.13); // E5
-      playTone(1046.5, 0.14, 0.26); // C6
-    } else if (kind === "warning") {
-      playTone(440, 0, 0.15, "triangle");
-      playTone(440, 0.19, 0.15, "triangle");
-    } else if (kind === "error") {
-      playTone(220, 0, 0.3, "sawtooth");
+    const clips = getSoundClips();
+    const audio = clips?.[kind];
+    if (audio) {
+      audio.volume = 1.0;
+      audio.currentTime = 0;
+      audio.play().catch(() => {});
     }
   } catch {
-    // Ignore blocked audio contexts
+    // Ignore playback errors
   }
 }
 
@@ -139,7 +217,7 @@ export default function EventCheckInAdminPage() {
   // 🎉 Verification Completed Modal State
   const [completedModalData, setCompletedModalData] = useState<{
     attendee: VerifiedAttendee;
-    isOfflineQueued: boolean;
+    syncState: "syncing" | "synced" | "offline-queued";
     verifiedAt: string;
   } | null>(null);
 
@@ -157,10 +235,11 @@ export default function EventCheckInAdminPage() {
     time: 0,
   });
 
-  // Unlock AudioContext on first touch/click anywhere on the page
+  // Preload & unlock audio on first user touch/click
   useEffect(() => {
+    getSoundClips();
     const handleFirstInteraction = () => {
-      unlockAudioContext();
+      unlockMediaAudio();
     };
     window.addEventListener("pointerdown", handleFirstInteraction, {
       passive: true,
@@ -199,7 +278,7 @@ export default function EventCheckInAdminPage() {
   }, []);
 
   const toggleAutoClaimMode = () => {
-    unlockAudioContext();
+    unlockMediaAudio();
     setAutoClaimOnScan((prev) => {
       const next = !prev;
       try {
@@ -302,7 +381,7 @@ export default function EventCheckInAdminPage() {
   // 🔑 Verify Staff Event Password
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    unlockAudioContext();
+    unlockMediaAudio();
     if (!passwordInput.trim()) return;
 
     setAuthLoading(true);
@@ -359,11 +438,26 @@ export default function EventCheckInAdminPage() {
     setFeedback(null);
   };
 
-  // ✅ Execute Claim & Open Verification Completed Modal
+  // ⚡ Optimistic Claim Execution: Opens Modal Immediately & Syncs to Sheet/Firestore
   const executeClaimForRecord = useCallback(
     async (record: VerifiedAttendee, isAutoTriggered = false) => {
       setClaiming(true);
       setFeedback(null);
+
+      const claimedRecord = { ...record, status: "CLAIMED" };
+      const nowIso = new Date().toISOString();
+
+      // 1. Immediately display the Completed Modal + play confirmation chime
+      setAttendee(claimedRecord);
+      setCompletedModalData({
+        attendee: claimedRecord,
+        syncState:
+          typeof navigator !== "undefined" && !navigator.onLine
+            ? "offline-queued"
+            : "syncing",
+        verifiedAt: nowIso,
+      });
+      triggerStaffFeedback("success");
 
       const queueForOfflineSync = () => {
         const alreadyQueued = offlineQueue.some(
@@ -376,19 +470,16 @@ export default function EventCheckInAdminPage() {
               rowIndex: record.rowIndex,
               email: record.email,
               name: record.name,
-              queuedAt: new Date().toISOString(),
+              queuedAt: nowIso,
             },
           ];
           persistQueue(updated);
         }
-        const claimedRecord = { ...record, status: "CLAIMED" };
-        setAttendee(claimedRecord);
-        setCompletedModalData({
-          attendee: claimedRecord,
-          isOfflineQueued: true,
-          verifiedAt: new Date().toISOString(),
-        });
-        triggerStaffFeedback("success");
+        setCompletedModalData((prev) =>
+          prev && prev.attendee.rowIndex === record.rowIndex
+            ? { ...prev, syncState: "offline-queued" }
+            : prev
+        );
       };
 
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -397,6 +488,7 @@ export default function EventCheckInAdminPage() {
         return;
       }
 
+      // 2. Sync to Google Sheets + Firestore in background
       try {
         const res = await fetch("/api/event-verify", {
           method: "POST",
@@ -413,14 +505,11 @@ export default function EventCheckInAdminPage() {
           throw new Error(data.error || "Failed to verify attendee");
         }
 
-        const claimedRecord = { ...record, status: "CLAIMED" };
-        setAttendee(claimedRecord);
-        setCompletedModalData({
-          attendee: claimedRecord,
-          isOfflineQueued: false,
-          verifiedAt: new Date().toISOString(),
-        });
-        triggerStaffFeedback("success");
+        setCompletedModalData((prev) =>
+          prev && prev.attendee.rowIndex === record.rowIndex
+            ? { ...prev, syncState: "synced" }
+            : prev
+        );
         setFeedback({
           type: "success",
           text: `${isAutoTriggered ? "⚡ Auto-Claim สำเร็จ! " : ""}ยืนยันสิทธิ์ให้คุณ "${record.name}" เรียบร้อยแล้ว`,
@@ -533,7 +622,7 @@ export default function EventCheckInAdminPage() {
 
   // 📷 Start Camera & Trigger Browser Permission Prompt
   const startScanner = useCallback(async () => {
-    unlockAudioContext();
+    unlockMediaAudio();
     setCameraError(null);
 
     if (typeof window !== "undefined" && !window.isSecureContext) {
@@ -562,7 +651,6 @@ export default function EventCheckInAdminPage() {
           const scannedValue = decodedText.trim();
           if (!scannedValue) return;
 
-          // Ignore scans while modal is open or within 3 seconds of identical code
           const now = Date.now();
           if (
             lastScannedRef.current.text === scannedValue &&
@@ -610,20 +698,20 @@ export default function EventCheckInAdminPage() {
   }, [hasAccess, startScanner, stopScanner]);
 
   const handleConfirmVerify = async () => {
-    unlockAudioContext();
+    unlockMediaAudio();
     if (!attendee || claiming) return;
     await executeClaimForRecord(attendee, false);
   };
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    unlockAudioContext();
+    unlockMediaAudio();
     if (!manualQuery.trim()) return;
     lookupAttendee(manualQuery, false);
   };
 
   const handleCloseCompletedModal = () => {
-    unlockAudioContext();
+    unlockMediaAudio();
     setCompletedModalData(null);
     setManualQuery("");
     setAttendee(null);
@@ -633,7 +721,7 @@ export default function EventCheckInAdminPage() {
   };
 
   const handleReset = () => {
-    unlockAudioContext();
+    unlockMediaAudio();
     setCompletedModalData(null);
     setManualQuery("");
     setAttendee(null);
@@ -721,6 +809,29 @@ export default function EventCheckInAdminPage() {
   return (
     <main className="min-h-screen bg-gray-900 text-white py-8 px-4 relative">
       {/* ========================================================================
+          ⏳ INSTANT SCANNING / VERIFYING LOADING OVERLAY
+      ======================================================================== */}
+      {loadingLookup && !completedModalData && (
+        <div
+          className="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="bg-gray-900/95 border border-white/20 rounded-3xl p-8 max-w-xs w-full shadow-2xl flex flex-col items-center space-y-4">
+            <div className="w-16 h-16 rounded-full border-4 border-red-500/30 border-t-red-500 animate-spin" />
+            <div>
+              <p className="text-lg font-extrabold text-white">
+                กำลังตรวจสอบข้อมูล...
+              </p>
+              <p className="text-xs text-gray-400 mt-1">
+                กรุณารอสักครู่ ระบบกำลังยืนยันสิทธิ์
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================
           🎉 VERIFICATION COMPLETED MODAL
       ======================================================================== */}
       {completedModalData && (
@@ -795,7 +906,15 @@ export default function EventCheckInAdminPage() {
               </div>
             </div>
 
-            {completedModalData.isOfflineQueued && (
+            {/* Background Sync Indicator */}
+            {completedModalData.syncState === "syncing" && (
+              <p className="text-xs text-emerald-300/90 flex items-center justify-center gap-2">
+                <span className="w-3 h-3 rounded-full border-2 border-emerald-300 border-t-transparent animate-spin" />
+                <span>กำลังบันทึกข้อมูลลง Google Sheets...</span>
+              </p>
+            )}
+
+            {completedModalData.syncState === "offline-queued" && (
               <p className="text-xs text-amber-300 bg-amber-500/15 border border-amber-400/30 rounded-xl p-2.5">
                 📡 บันทึกในคิวออฟไลน์แล้ว จะซิงค์เข้า Google Sheets อัตโนมัติเมื่อออนไลน์
               </p>
@@ -857,10 +976,13 @@ export default function EventCheckInAdminPage() {
           <div className="mt-2 flex items-center justify-center gap-4">
             <button
               type="button"
-              onClick={() => triggerStaffFeedback("success")}
+              onClick={() => {
+                unlockMediaAudio();
+                triggerStaffFeedback("success");
+              }}
               className="text-xs text-emerald-400 hover:text-emerald-300 underline transition-colors cursor-pointer"
             >
-              🔊 ทดสอบเสียงแจ้งเตือน ปิ๊ปๆๆ
+              🔊 ทดสอบเสียงแจ้งเตือน
             </button>
 
             {staffUnlocked && !isGoogleAdmin && (
@@ -894,7 +1016,7 @@ export default function EventCheckInAdminPage() {
             </div>
             <p className="text-xs text-gray-400 mt-0.5">
               {autoClaimOnScan
-                ? "สแกน QR Code ปุ๊บๆ ยืนยันสิทธิ์ (CLAIMED) ปั๊บๆ แบบอัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
+                ? "สแกน QR Code ปุ๊บ ยืนยันสิทธิ์ (CLAIMED) อัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
                 : "สแกนแล้วแสดงข้อมูลให้เจ้าหน้าที่ตรวจสอบก่อนกดปุ่มยืนยันสิทธิ์"}
             </p>
           </div>
