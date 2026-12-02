@@ -7,7 +7,17 @@ import { doc, setDoc } from "firebase/firestore";
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
 
-// 🔁 Exponential backoff wrapper for Google Sheets 429 rate-limits / transient 503s
+// 5-second in-memory cache to protect Google Sheets read quotas across 5 staff lanes
+type CachedSheetData = {
+  sheetTitle: string;
+  allRows: string[][];
+  fetchedAt: number;
+};
+
+let sheetCache: CachedSheetData | null = null;
+const CACHE_TTL_MS = 5000;
+
+// Exponential backoff wrapper for Google Sheets 429 rate-limits / transient 503s
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
   let attempt = 0;
   while (true) {
@@ -89,6 +99,31 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   return title;
 }
 
+async function getCachedSheetRows(
+  sheets: ReturnType<typeof google.sheets>,
+  forceRefresh = false
+): Promise<CachedSheetData> {
+  const now = Date.now();
+  if (!forceRefresh && sheetCache && now - sheetCache.fetchedAt < CACHE_TTL_MS) {
+    return sheetCache;
+  }
+
+  const sheetTitle = sheetCache?.sheetTitle || (await resolveSheetTitle(sheets));
+  const response = await withRetry(() =>
+    sheets.spreadsheets.values.get({
+      spreadsheetId: SPREADSHEET_ID,
+      range: `'${sheetTitle}'!A1:Z`,
+    })
+  );
+
+  sheetCache = {
+    sheetTitle,
+    allRows: response.data.values || [],
+    fetchedAt: now,
+  };
+  return sheetCache;
+}
+
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
@@ -129,7 +164,7 @@ function normalizePhone(raw: string): string {
   return digits;
 }
 
-// 🔍 LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
+// LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
@@ -154,16 +189,8 @@ export async function GET(req: Request) {
       /^[\d\s\-+()]+$/.test(rawQuery);
 
     const sheets = await getSheetsInstance();
-    const sheetTitle = await resolveSheetTitle(sheets);
+    const { allRows } = await getCachedSheetRows(sheets);
 
-    const response = await withRetry(() =>
-      sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID,
-        range: `'${sheetTitle}'!A1:Z`,
-      })
-    );
-
-    const allRows = response.data.values || [];
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
     const { nameCol, phoneCol, statusCol } = detectColumnIndexes(headers);
@@ -225,7 +252,6 @@ export async function GET(req: Request) {
           status: row[statusCol] || "NOT CLAIMED",
         });
 
-        // Stop early on exact email/phone match or after 10 name candidates
         if (rawQuery.includes("@") || isPhoneSearch || matches.length >= 10) {
           break;
         }
@@ -240,7 +266,6 @@ export async function GET(req: Request) {
       });
     }
 
-    // Return primary match at top-level for backwards compatibility + full matches list
     return NextResponse.json({
       ...matches[0],
       matches,
@@ -253,7 +278,7 @@ export async function GET(req: Request) {
   }
 }
 
-// 👕 MARK T-SHIRT AS CLAIMED & NOTIFY USER SCREEN
+// MARK AS CLAIMED & NOTIFY USER SCREEN
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -269,25 +294,11 @@ export async function POST(req: Request) {
     }
 
     const sheets = await getSheetsInstance();
-    const sheetTitle = await resolveSheetTitle(sheets);
+    const cached = await getCachedSheetRows(sheets);
+    const { sheetTitle, allRows } = cached;
 
-    const [headerRes, rowRes] = await Promise.all([
-      withRetry(() =>
-        sheets.spreadsheets.values.get({
-          spreadsheetId: SPREADSHEET_ID,
-          range: `'${sheetTitle}'!A1:Z1`,
-        })
-      ),
-      withRetry(() =>
-        sheets.spreadsheets.values.get({
-          spreadsheetId: SPREADSHEET_ID,
-          range: `'${sheetTitle}'!A${rowIndex}:Z${rowIndex}`,
-        })
-      ),
-    ]);
-
-    const headers = headerRes.data.values?.[0] || [];
-    const targetRow = rowRes.data.values?.[0] || [];
+    const headers = allRows[0] || [];
+    const targetRow = allRows[rowIndex - 1] || [];
     const { nameCol, statusCol } = detectColumnIndexes(headers);
     const statusColLetter = indexToColumnLetter(statusCol);
 
@@ -314,7 +325,12 @@ export async function POST(req: Request) {
       })
     );
 
-    // 2. Push real-time update to Firestore
+    // 2. Immediately update in-memory cache so other staff lanes see "CLAIMED" right away
+    if (sheetCache && sheetCache.allRows[rowIndex - 1]) {
+      sheetCache.allRows[rowIndex - 1][statusCol] = "CLAIMED";
+    }
+
+    // 3. Push real-time update to Firestore
     const checkinId =
       resolvedEmail && resolvedEmail !== "N/A"
         ? resolvedEmail.toLowerCase().trim()
@@ -340,7 +356,7 @@ export async function POST(req: Request) {
       success: true,
       checkinId,
       email: resolvedEmail,
-      message: "T-shirt marked as claimed successfully!",
+      message: "Marked as claimed successfully!",
     });
   } catch (error: unknown) {
     console.error("Event Claim Error:", error);

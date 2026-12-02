@@ -26,7 +26,6 @@ const OFFLINE_QUEUE_KEY = "ihavecpu_offline_claim_queue";
 const AUTO_CLAIM_PREF_KEY = "ihavecpu_auto_claim_mode";
 
 // 🔊 Generate real WAV audio data-URIs so HTML5 <audio> plays over the Media channel
-// (Works reliably on iOS Safari & Android Chrome even when ringer silent switch is ON)
 function createWavDataUri(
   notes: Array<{ freq: number; durationMs: number; volume?: number }>
 ): string {
@@ -38,7 +37,6 @@ function createWavDataUri(
     const vol = note.volume ?? 0.6;
     for (let i = 0; i < numSamples; i++) {
       const t = i / sampleRate;
-      // Smooth attack & decay envelope to prevent speaker clicks
       const attack = Math.min(1, i / (sampleRate * 0.01));
       const release = Math.min(1, (numSamples - i) / (sampleRate * 0.02));
       const envelope = attack * release;
@@ -65,8 +63,8 @@ function createWavDataUri(
   writeString(8, "WAVE");
   writeString(12, "fmt ");
   view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
@@ -89,7 +87,6 @@ function createWavDataUri(
   return `data:audio/wav;base64,${btoa(binary)}`;
 }
 
-// Pre-built sound clips cached once on client
 let soundCache: Record<
   "found" | "success" | "warning" | "error",
   HTMLAudioElement
@@ -103,9 +100,9 @@ function getSoundClips() {
     );
     const successAudio = new Audio(
       createWavDataUri([
-        { freq: 659.25, durationMs: 110, volume: 0.75 }, // E5
+        { freq: 659.25, durationMs: 110, volume: 0.75 },
         { freq: 0, durationMs: 30 },
-        { freq: 1046.5, durationMs: 220, volume: 0.85 }, // C6
+        { freq: 1046.5, durationMs: 220, volume: 0.85 },
       ])
     );
     const warningAudio = new Audio(
@@ -134,7 +131,6 @@ function getSoundClips() {
   return soundCache;
 }
 
-// Unlock HTML5 audio elements during first user tap so async scans play out loud
 let audioUnlocked = false;
 function unlockMediaAudio() {
   if (audioUnlocked || typeof window === "undefined") return;
@@ -164,7 +160,6 @@ function triggerStaffFeedback(
 ) {
   if (typeof window === "undefined") return;
 
-  // 1. Haptic Vibration
   if ("vibrate" in navigator) {
     try {
       if (kind === "found") navigator.vibrate(120);
@@ -176,7 +171,6 @@ function triggerStaffFeedback(
     }
   }
 
-  // 2. Play HTML5 <audio> WAV clip
   try {
     const clips = getSoundClips();
     const audio = clips?.[kind];
@@ -234,6 +228,14 @@ export default function EventCheckInAdminPage() {
     text: "",
     time: 0,
   });
+
+  // Guards against scanning behind open modal & concurrent queue flushes
+  const scannerPausedRef = useRef(false);
+  const isFlushingRef = useRef(false);
+
+  useEffect(() => {
+    scannerPausedRef.current = Boolean(completedModalData || loadingLookup);
+  }, [completedModalData, loadingLookup]);
 
   // Preload & unlock audio on first user touch/click
   useEffect(() => {
@@ -299,9 +301,15 @@ export default function EventCheckInAdminPage() {
     }
   }, []);
 
-  // 🔄 Flush Offline Queue to Google Sheets whenever connection is online
+  // 🔄 Flush Offline Queue safely (with concurrency lock)
   const flushOfflineQueue = useCallback(async () => {
-    if (typeof window === "undefined" || !navigator.onLine) return;
+    if (
+      typeof window === "undefined" ||
+      !navigator.onLine ||
+      isFlushingRef.current
+    ) {
+      return;
+    }
 
     let currentQueue: QueuedClaim[] = [];
     try {
@@ -313,37 +321,42 @@ export default function EventCheckInAdminPage() {
 
     if (currentQueue.length === 0) return;
 
+    isFlushingRef.current = true;
     setSyncingQueue(true);
     const remaining: QueuedClaim[] = [];
 
-    for (const item of currentQueue) {
-      try {
-        const res = await fetch("/api/event-verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            rowIndex: item.rowIndex,
-            email: item.email,
-            name: item.name,
-          }),
-        });
-        if (!res.ok) {
+    try {
+      for (const item of currentQueue) {
+        try {
+          const res = await fetch("/api/event-verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rowIndex: item.rowIndex,
+              email: item.email,
+              name: item.name,
+            }),
+          });
+          if (!res.ok) {
+            remaining.push(item);
+          }
+        } catch {
           remaining.push(item);
         }
-      } catch {
-        remaining.push(item);
       }
-    }
 
-    persistQueue(remaining);
-    setSyncingQueue(false);
+      persistQueue(remaining);
 
-    if (remaining.length === 0 && currentQueue.length > 0) {
-      triggerStaffFeedback("success");
-      setFeedback({
-        type: "success",
-        text: `ซิงค์ข้อมูลที่บันทึกแบบออฟไลน์ทั้งหมด (${currentQueue.length} รายการ) เข้า Google Sheets สำเร็จแล้ว!`,
-      });
+      if (remaining.length === 0 && currentQueue.length > 0) {
+        triggerStaffFeedback("success");
+        setFeedback({
+          type: "success",
+          text: `ซิงค์ข้อมูลที่บันทึกแบบออฟไลน์ทั้งหมด (${currentQueue.length} รายการ) เข้า Google Sheets สำเร็จแล้ว!`,
+        });
+      }
+    } finally {
+      isFlushingRef.current = false;
+      setSyncingQueue(false);
     }
   }, [persistQueue]);
 
@@ -377,6 +390,35 @@ export default function EventCheckInAdminPage() {
     adminEmails.includes(session!.user!.email!.toLowerCase());
 
   const hasAccess = staffUnlocked || isGoogleAdmin;
+
+  // 📱 Keep staff phone screen awake while scanner is unlocked
+  useEffect(() => {
+    if (!hasAccess || typeof navigator === "undefined" || !("wakeLock" in navigator)) {
+      return;
+    }
+
+    let wakeLock: WakeLockSentinel | null = null;
+    const requestWakeLock = async () => {
+      try {
+        wakeLock = await navigator.wakeLock.request("screen");
+      } catch {
+        // Ignore if low battery or unsupported browser
+      }
+    };
+
+    requestWakeLock();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        requestWakeLock();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      wakeLock?.release().catch(() => {});
+    };
+  }, [hasAccess]);
 
   // 🔑 Verify Staff Event Password
   const handlePasswordLogin = async (e: React.FormEvent) => {
@@ -438,7 +480,7 @@ export default function EventCheckInAdminPage() {
     setFeedback(null);
   };
 
-  // ⚡ Optimistic Claim Execution: Opens Modal Immediately & Syncs to Sheet/Firestore
+  // ⚡ Optimistic Claim Execution (Reads latest queue directly from localStorage)
   const executeClaimForRecord = useCallback(
     async (record: VerifiedAttendee, isAutoTriggered = false) => {
       setClaiming(true);
@@ -447,7 +489,6 @@ export default function EventCheckInAdminPage() {
       const claimedRecord = { ...record, status: "CLAIMED" };
       const nowIso = new Date().toISOString();
 
-      // 1. Immediately display the Completed Modal + play confirmation chime
       setAttendee(claimedRecord);
       setCompletedModalData({
         attendee: claimedRecord,
@@ -460,21 +501,29 @@ export default function EventCheckInAdminPage() {
       triggerStaffFeedback("success");
 
       const queueForOfflineSync = () => {
-        const alreadyQueued = offlineQueue.some(
+        let latestQueue: QueuedClaim[] = [];
+        try {
+          const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+          latestQueue = raw ? JSON.parse(raw) : [];
+        } catch {
+          latestQueue = [];
+        }
+
+        const alreadyQueued = latestQueue.some(
           (q) => q.rowIndex === record.rowIndex
         );
         if (!alreadyQueued) {
-          const updated = [
-            ...offlineQueue,
+          persistQueue([
+            ...latestQueue,
             {
               rowIndex: record.rowIndex,
               email: record.email,
               name: record.name,
               queuedAt: nowIso,
             },
-          ];
-          persistQueue(updated);
+          ]);
         }
+
         setCompletedModalData((prev) =>
           prev && prev.attendee.rowIndex === record.rowIndex
             ? { ...prev, syncState: "offline-queued" }
@@ -488,7 +537,6 @@ export default function EventCheckInAdminPage() {
         return;
       }
 
-      // 2. Sync to Google Sheets + Firestore in background
       try {
         const res = await fetch("/api/event-verify", {
           method: "POST",
@@ -520,7 +568,7 @@ export default function EventCheckInAdminPage() {
         setClaiming(false);
       }
     },
-    [offlineQueue, persistQueue]
+    [persistQueue]
   );
 
   // Select a single attendee record
@@ -648,13 +696,16 @@ export default function EventCheckInAdminPage() {
         { facingMode: "environment" },
         { fps: 10, qrbox: { width: 240, height: 240 } },
         (decodedText) => {
+          // Ignore camera frames while verifying or while Completed Modal is open
+          if (scannerPausedRef.current) return;
+
           const scannedValue = decodedText.trim();
           if (!scannedValue) return;
 
           const now = Date.now();
           if (
             lastScannedRef.current.text === scannedValue &&
-            now - lastScannedRef.current.time < 3000
+            now - lastScannedRef.current.time < 3500
           ) {
             return;
           }
@@ -710,6 +761,7 @@ export default function EventCheckInAdminPage() {
     lookupAttendee(manualQuery, false);
   };
 
+  // Keep lastScannedRef cooldown intact on modal close so departing guest isn't re-scanned
   const handleCloseCompletedModal = () => {
     unlockMediaAudio();
     setCompletedModalData(null);
@@ -717,7 +769,6 @@ export default function EventCheckInAdminPage() {
     setAttendee(null);
     setDuplicateMatches([]);
     setFeedback(null);
-    lastScannedRef.current = { text: "", time: 0 };
   };
 
   const handleReset = () => {
@@ -841,7 +892,6 @@ export default function EventCheckInAdminPage() {
           aria-modal="true"
         >
           <div className="w-full max-w-md bg-gradient-to-b from-emerald-950 via-gray-900 to-gray-950 border-2 border-emerald-400/60 rounded-3xl p-7 shadow-[0_0_50px_rgba(16,185,129,0.4)] text-center space-y-5">
-            {/* Success Check Icon */}
             <div className="w-20 h-20 bg-emerald-500 rounded-full flex items-center justify-center mx-auto shadow-[0_0_30px_rgba(16,185,129,0.7)]">
               <svg
                 className="w-11 h-11 text-white"
@@ -874,7 +924,6 @@ export default function EventCheckInAdminPage() {
               </p>
             </div>
 
-            {/* Verified Attendee Details (Name, Tel, Email) */}
             <div className="bg-black/50 border border-white/15 rounded-2xl p-4 text-left space-y-3">
               <div>
                 <p className="text-[11px] uppercase tracking-wider text-gray-400">
@@ -906,7 +955,6 @@ export default function EventCheckInAdminPage() {
               </div>
             </div>
 
-            {/* Background Sync Indicator */}
             {completedModalData.syncState === "syncing" && (
               <p className="text-xs text-emerald-300/90 flex items-center justify-center gap-2">
                 <span className="w-3 h-3 rounded-full border-2 border-emerald-300 border-t-transparent animate-spin" />
@@ -1016,7 +1064,7 @@ export default function EventCheckInAdminPage() {
             </div>
             <p className="text-xs text-gray-400 mt-0.5">
               {autoClaimOnScan
-                ? "สแกน QR Code ปุ๊บ ยืนยันสิทธิ์ (CLAIMED) อัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
+                ? "สแกน QR Code ปุ๊บๆ ยืนยันสิทธิ์ ปั๊ปๆ อัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
                 : "สแกนแล้วแสดงข้อมูลให้เจ้าหน้าที่ตรวจสอบก่อนกดปุ่มยืนยันสิทธิ์"}
             </p>
           </div>
@@ -1158,7 +1206,7 @@ export default function EventCheckInAdminPage() {
           </div>
         )}
 
-        {/* Attendee Verification Result Card (shown when Auto-Claim is OFF or already CLAIMED) */}
+        {/* Attendee Verification Result Card */}
         {attendee && attendee.found && !completedModalData && (
           <div className="bg-white/10 backdrop-blur-lg border border-white/20 rounded-3xl p-6 shadow-2xl space-y-5">
             <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-4">
