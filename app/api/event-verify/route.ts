@@ -1,10 +1,13 @@
 // app/api/event-verify/route.ts
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
+import { db } from "@/lib/firebase";
+import { doc, setDoc } from "firebase/firestore";
 
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
 
+// 5-second in-memory cache to protect Google Sheets read quotas across 5 staff lanes
 type CachedSheetData = {
   sheetTitle: string;
   allRows: string[][];
@@ -14,6 +17,7 @@ type CachedSheetData = {
 let sheetCache: CachedSheetData | null = null;
 const CACHE_TTL_MS = 5000;
 
+// Exponential backoff wrapper for Google Sheets 429 rate-limits / transient 503s
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
   let attempt = 0;
   while (true) {
@@ -73,7 +77,7 @@ function indexToColumnLetter(index: number): string {
 
 async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   if (!SPREADSHEET_ID) {
-    throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
+    throw new Error("Missing GOOGLE_SHEET_ID environment variable");
   }
 
   const meta = await withRetry(() =>
@@ -85,9 +89,7 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
 
   const allSheets = meta.data.sheets || [];
   const matchedSheet =
-    allSheets.find((s) => s.properties?.sheetId === TARGET_GID) ||
-    allSheets.find((s) => s.properties?.title === "Form Responses") ||
-    allSheets[0];
+    allSheets.find((s) => s.properties?.sheetId === TARGET_GID) || allSheets[0];
 
   const title = matchedSheet?.properties?.title;
   if (!title) {
@@ -141,24 +143,14 @@ function detectColumnIndexes(headers: string[]) {
       h.includes("โทร")
   );
 
-  const emailIdx = lowerHeaders.findIndex(
-    (h) => h.includes("email") || h.includes("e-mail") || h.includes("อีเมล")
-  );
-
-  const checkinIdx = lowerHeaders.findIndex(
-    (h) =>
-      h.includes("check in") ||
-      h.includes("checkin") ||
-      h.includes("status") ||
-      h.includes("claim") ||
-      h.includes("สถานะ")
+  const statusIdx = lowerHeaders.findIndex(
+    (h) => h.includes("status") || h.includes("claim") || h.includes("สถานะ")
   );
 
   return {
     nameCol: nameIdx !== -1 ? nameIdx : 1,
-    phoneCol: phoneIdx !== -1 ? phoneIdx : 4,
-    emailCol: emailIdx !== -1 ? emailIdx : 5,
-    checkinCol: checkinIdx !== -1 ? checkinIdx : 8,
+    phoneCol: phoneIdx !== -1 ? phoneIdx : 3,
+    statusCol: statusIdx !== -1 ? statusIdx : 10,
   };
 }
 
@@ -172,6 +164,7 @@ function normalizePhone(raw: string): string {
   return digits;
 }
 
+// LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
@@ -200,8 +193,7 @@ export async function GET(req: Request) {
 
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
-    const { nameCol, phoneCol, emailCol, checkinCol } =
-      detectColumnIndexes(headers);
+    const { nameCol, phoneCol, statusCol } = detectColumnIndexes(headers);
 
     const matches: Array<{
       found: boolean;
@@ -216,12 +208,11 @@ export async function GET(req: Request) {
     for (let i = 0; i < dataRows.length; i++) {
       const row = dataRows[i] || [];
 
-      const rawEmailCell =
-        row[emailCol] ||
-        row.find((cell) => typeof cell === "string" && cell.includes("@")) ||
-        "";
-      const rowEmail = String(rawEmailCell).toLowerCase().trim();
-      const rowName = String(row[nameCol] || "").trim();
+      const emailCell = row.find(
+        (cell) => typeof cell === "string" && cell.includes("@")
+      );
+      const rowEmail = emailCell?.toLowerCase().trim() || "";
+      const rowName = String(row[nameCol] || row[1] || "").trim();
       const rowPhoneRaw = String(row[phoneCol] || "").trim();
       const rowPhoneNormalized = normalizePhone(rowPhoneRaw);
 
@@ -231,8 +222,16 @@ export async function GET(req: Request) {
         isMatch = rowEmail === normalizedText;
       } else if (isPhoneSearch) {
         isMatch =
-          rowPhoneNormalized.length >= 9 &&
-          rowPhoneNormalized === normalizedQueryPhone;
+          (rowPhoneNormalized.length >= 9 &&
+            rowPhoneNormalized === normalizedQueryPhone) ||
+          row.some((cell) => {
+            const cellStr = String(cell || "");
+            return (
+              !cellStr.includes("@") &&
+              /^[\d\s\-+()]+$/.test(cellStr) &&
+              normalizePhone(cellStr) === normalizedQueryPhone
+            );
+          });
       } else {
         const normalizedRowName = rowName.toLowerCase().replace(/\s+/g, " ");
         isMatch =
@@ -243,7 +242,6 @@ export async function GET(req: Request) {
 
       if (isMatch) {
         const rowIndex = i + 2;
-        const rawCheckin = String(row[checkinCol] || "").trim();
         matches.push({
           found: true,
           rowIndex,
@@ -251,7 +249,7 @@ export async function GET(req: Request) {
           email: rowEmail || "N/A",
           name: rowName || "N/A",
           phone: rowPhoneRaw || "N/A",
-          status: rawCheckin ? rawCheckin.toUpperCase() : "NOT CLAIMED",
+          status: row[statusCol] || "NOT CLAIMED",
         });
 
         if (rawQuery.includes("@") || isPhoneSearch || matches.length >= 10) {
@@ -280,10 +278,13 @@ export async function GET(req: Request) {
   }
 }
 
+// MARK AS CLAIMED & NOTIFY USER SCREEN
 export async function POST(req: Request) {
   try {
     const body = await req.json();
     const { rowIndex } = body;
+    let resolvedEmail: string | undefined = body.email;
+    let resolvedName: string | undefined = body.name;
 
     if (!rowIndex) {
       return NextResponse.json(
@@ -297,13 +298,26 @@ export async function POST(req: Request) {
     const { sheetTitle, allRows } = cached;
 
     const headers = allRows[0] || [];
-    const { checkinCol } = detectColumnIndexes(headers);
-    const checkinColLetter = indexToColumnLetter(checkinCol);
+    const targetRow = allRows[rowIndex - 1] || [];
+    const { nameCol, statusCol } = detectColumnIndexes(headers);
+    const statusColLetter = indexToColumnLetter(statusCol);
 
+    if (!resolvedEmail || resolvedEmail === "N/A") {
+      const emailCell = targetRow.find(
+        (cell) => typeof cell === "string" && cell.includes("@")
+      );
+      if (emailCell) resolvedEmail = emailCell.trim();
+    }
+    if (!resolvedName || resolvedName === "N/A") {
+      resolvedName =
+        targetRow[nameCol] || targetRow[1] || targetRow[2] || "Attendee";
+    }
+
+    // 1. Update Google Sheets with automatic retry protection
     await withRetry(() =>
       sheets.spreadsheets.values.update({
         spreadsheetId: SPREADSHEET_ID,
-        range: `'${sheetTitle}'!${checkinColLetter}${rowIndex}`,
+        range: `'${sheetTitle}'!${statusColLetter}${rowIndex}`,
         valueInputOption: "USER_ENTERED",
         requestBody: {
           values: [["CLAIMED"]],
@@ -311,18 +325,43 @@ export async function POST(req: Request) {
       })
     );
 
+    // 2. Immediately update in-memory cache so other staff lanes see "CLAIMED" right away
     if (sheetCache && sheetCache.allRows[rowIndex - 1]) {
-      sheetCache.allRows[rowIndex - 1][checkinCol] = "CLAIMED";
+      sheetCache.allRows[rowIndex - 1][statusCol] = "CLAIMED";
+    }
+
+    // 3. Push real-time update to Firestore
+    const checkinId =
+      resolvedEmail && resolvedEmail !== "N/A"
+        ? resolvedEmail.toLowerCase().trim()
+        : `row-${rowIndex}`;
+
+    try {
+      await setDoc(
+        doc(db, "checkins", checkinId),
+        {
+          checkinId,
+          email: resolvedEmail || "N/A",
+          name: resolvedName || "Attendee",
+          status: "CLAIMED",
+          verifiedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    } catch (firestoreErr) {
+      console.error("Firestore sync warning:", firestoreErr);
     }
 
     return NextResponse.json({
       success: true,
-      message: "Checked in successfully!",
+      checkinId,
+      email: resolvedEmail,
+      message: "Marked as claimed successfully!",
     });
   } catch (error: unknown) {
     console.error("Event Claim Error:", error);
     const message =
-      error instanceof Error ? error.message : "Failed to update check-in status";
+      error instanceof Error ? error.message : "Failed to update claim status";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
