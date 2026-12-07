@@ -2,8 +2,47 @@
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
 
-const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
+const SPREADSHEET_ID =
+  process.env.GOOGLE_SHEET_ID_EVENT || process.env.GOOGLE_SHEET_ID;
 const TARGET_GID = 1030331899;
+
+// 5-second cache to protect Google Sheets read quotas
+let cachedPool: {
+  participants: string[];
+  totalVerified: number;
+  fetchedAt: number;
+} | null = null;
+const CACHE_TTL_MS = 5000;
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      attempt++;
+      const status =
+        typeof err === "object" && err !== null && "code" in err
+          ? Number((err as { code?: number | string }).code)
+          : undefined;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isRetryable =
+        status === 429 ||
+        status === 503 ||
+        status === 500 ||
+        msg.includes("Quota exceeded") ||
+        msg.includes("Rate Limit") ||
+        msg.includes("ECONNRESET");
+
+      if (!isRetryable || attempt >= maxRetries) {
+        throw err;
+      }
+
+      const delayMs = 400 * Math.pow(2, attempt - 1) + Math.random() * 200;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
 
 async function getSheetsInstance() {
   const formatPrivateKey = (key: string | undefined) => {
@@ -24,13 +63,17 @@ async function getSheetsInstance() {
 
 async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   if (!SPREADSHEET_ID) {
-    throw new Error("Missing GOOGLE_SHEET_ID environment variable");
+    throw new Error(
+      "Missing GOOGLE_SHEET_ID_EVENT or GOOGLE_SHEET_ID environment variable"
+    );
   }
 
-  const meta = await sheets.spreadsheets.get({
-    spreadsheetId: SPREADSHEET_ID,
-    fields: "sheets.properties(sheetId,title)",
-  });
+  const meta = await withRetry(() =>
+    sheets.spreadsheets.get({
+      spreadsheetId: SPREADSHEET_ID,
+      fields: "sheets.properties(sheetId,title)",
+    })
+  );
 
   const allSheets = meta.data.sheets || [];
   const matchedSheet =
@@ -59,20 +102,30 @@ function detectColumnIndexes(headers: string[]) {
   );
 
   return {
-    nameCol: nameIdx !== -1 ? nameIdx : 1,       // Fallback: Column B
-    statusCol: statusIdx !== -1 ? statusIdx : 10, // Fallback: Column K
+    nameCol: nameIdx !== -1 ? nameIdx : 1,
+    statusCol: statusIdx !== -1 ? statusIdx : 10,
   };
 }
 
 export async function GET() {
   try {
+    const now = Date.now();
+    if (cachedPool && now - cachedPool.fetchedAt < CACHE_TTL_MS) {
+      return NextResponse.json({
+        participants: cachedPool.participants,
+        totalVerified: cachedPool.totalVerified,
+      });
+    }
+
     const sheets = await getSheetsInstance();
     const sheetTitle = await resolveSheetTitle(sheets);
 
-    const response = await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A1:Z`,
-    });
+    const response = await withRetry(() =>
+      sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `'${sheetTitle}'!A1:Z`,
+      })
+    );
 
     const allRows = response.data.values || [];
     const headers = allRows[0] || [];
@@ -90,12 +143,15 @@ export async function GET() {
       .map((row) => String(row[nameCol] || row[1] || "").trim())
       .filter((name) => name !== "");
 
-    // Deduplicate names while preserving order
-    const uniqueParticipants = Array.from(new Set(verifiedParticipants));
+    cachedPool = {
+      participants: verifiedParticipants,
+      totalVerified: verifiedParticipants.length,
+      fetchedAt: now,
+    };
 
     return NextResponse.json({
-      participants: uniqueParticipants,
-      totalVerified: uniqueParticipants.length,
+      participants: verifiedParticipants,
+      totalVerified: verifiedParticipants.length,
     });
   } catch (error: unknown) {
     console.error("Get Verified Participants Error:", error);
