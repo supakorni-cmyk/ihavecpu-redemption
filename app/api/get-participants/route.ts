@@ -88,25 +88,16 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
-  const nameIdx = lowerHeaders.findIndex(
-    (h) =>
-      (h.includes("name") || h.includes("ชื่อ")) &&
-      !h.includes("nickname") &&
-      !h.includes("ชื่อเล่น")
-  );
-
   const checkinIdx = lowerHeaders.findIndex(
     (h) =>
-      h.includes("check in") ||
-      h.includes("checkin") ||
-      h.includes("status") ||
-      h.includes("claim") ||
-      h.includes("สถานะ")
+      (h.includes("check in") || h.includes("checkin") || h.includes("claim")) &&
+      !h.includes("winner") &&
+      !h.includes("prize")
   );
 
   return {
-    nameCol: nameIdx !== -1 ? nameIdx : 1,         // Column B
-    checkinCol: checkinIdx !== -1 ? checkinIdx : 8 // Column I (CHECK IN)
+    nameCol: 1,                                   // Column B
+    statusCol: checkinIdx !== -1 ? checkinIdx : 9 // Column J (index 9) fallback
   };
 }
 
@@ -127,22 +118,21 @@ export async function GET() {
     const response = await withRetry(() =>
       sheets.spreadsheets.values.get({
         spreadsheetId: SPREADSHEET_ID,
-        range: `'${sheetTitle}'!A1:Z`,
+        range: `'${sheetTitle}'!A1:J`,
       })
     );
 
     const allRows = response.data.values || [];
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
-    const { nameCol, checkinCol } = detectColumnIndexes(headers);
+    const { nameCol, statusCol } = detectColumnIndexes(headers);
 
-    // Filter rows where Column I (CHECK IN) is "CLAIMED" (or checked-in)
     const verifiedParticipants = dataRows
       .filter((row) => {
-        const val = String(row[checkinCol] || "")
+        const status = String(row[statusCol] || "")
           .toUpperCase()
           .trim();
-        return val === "CLAIMED" || val === "CHECKED IN" || val === "YES" || val === "TRUE";
+        return status === "CLAIMED";
       })
       .map((row) => String(row[nameCol] || "").trim())
       .filter((name) => name !== "");
