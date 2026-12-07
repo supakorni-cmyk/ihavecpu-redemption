@@ -76,7 +76,7 @@ function detectColumnIndexes(headers: string[]) {
 
   return {
     nameCol: nameIdx !== -1 ? nameIdx : 1,
-    phoneCol: phoneIdx !== -1 ? phoneIdx : 3,
+    phoneCol: phoneIdx !== -1 ? phoneIdx : 4,
     statusCol: statusIdx !== -1 ? statusIdx : 10,
   };
 }
