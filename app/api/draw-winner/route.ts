@@ -6,27 +6,6 @@ import crypto from "crypto";
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
 
-// Server-side live stage state (replaces Firestore)
-type LiveDrawState = {
-  isDrawing: boolean;
-  winner: string | null;
-  winnerPhoneMasked: string | null;
-  winnerRowIndex: number | null;
-  prize: string;
-  drawnAt: string | null;
-  updatedAt: string;
-};
-
-let liveDrawState: LiveDrawState = {
-  isDrawing: false,
-  winner: null,
-  winnerPhoneMasked: null,
-  winnerRowIndex: null,
-  prize: "Lucky Draw Prize",
-  drawnAt: null,
-  updatedAt: new Date().toISOString(),
-};
-
 async function getSheetsInstance() {
   const formatPrivateKey = (key: string | undefined) => {
     if (!key) return undefined;
@@ -97,10 +76,6 @@ function detectColumnIndexes(headers: string[]) {
       h.includes("โทร")
   );
 
-  const emailIdx = lowerHeaders.findIndex(
-    (h) => h.includes("email") || h.includes("e-mail") || h.includes("อีเมล")
-  );
-
   const winnerIdx = lowerHeaders.findIndex((h) => h.includes("winner"));
   const prizeIdx = lowerHeaders.findIndex((h) => h.includes("prize"));
 
@@ -116,7 +91,6 @@ function detectColumnIndexes(headers: string[]) {
   return {
     nameCol: nameIdx !== -1 ? nameIdx : 1,         // Column B
     phoneCol: phoneIdx !== -1 ? phoneIdx : 4,      // Column E
-    emailCol: emailIdx !== -1 ? emailIdx : 5,      // Column F
     winnerCol: winnerIdx !== -1 ? winnerIdx : 6,   // Column G
     prizeCol: prizeIdx !== -1 ? prizeIdx : 7,      // Column H
     checkinCol: checkinIdx !== -1 ? checkinIdx : 8 // Column I
@@ -131,53 +105,6 @@ function maskPhone(raw: string): string {
   return raw ? "***" : "N/A";
 }
 
-// GET current live stage state & past winners directly from Google Sheets
-export async function GET() {
-  try {
-    const sheets = await getSheetsInstance();
-    const sheetTitle = await resolveSheetTitle(sheets);
-    const response = await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A1:Z`,
-    });
-
-    const allRows = response.data.values || [];
-    const headers = allRows[0] || [];
-    const dataRows = allRows.slice(1);
-    const { nameCol, phoneCol, winnerCol, prizeCol } =
-      detectColumnIndexes(headers);
-
-    const winners = dataRows
-      .map((row, idx) => {
-        const winnerStatus = String(row[winnerCol] || "")
-          .toUpperCase()
-          .trim();
-        if (winnerStatus !== "WINNER" && winnerStatus !== "ABSENT") return null;
-
-        return {
-          id: `row-${idx + 2}`,
-          rowIndex: idx + 2,
-          name: String(row[nameCol] || "").trim(),
-          phoneMasked: maskPhone(String(row[phoneCol] || "")),
-          prize: String(row[prizeCol] || "").trim(),
-          status: winnerStatus,
-        };
-      })
-      .filter(Boolean);
-
-    return NextResponse.json({
-      state: liveDrawState,
-      ...liveDrawState,
-      winners,
-    });
-  } catch (error: unknown) {
-    console.error("Get Draw State Error:", error);
-    const message =
-      error instanceof Error ? error.message : "Failed to load draw state";
-    return NextResponse.json({ error: message }, { status: 500 });
-  }
-}
-
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -185,76 +112,53 @@ export async function POST(req: Request) {
       action = "draw",
       prize = "Lucky Draw Prize",
       allowRepeatWinners = false,
+      grandPrizeMode = false,
+      count = 1,
       winnerRowIndex,
     } = body;
 
-    // 1. Start shuffling animation on stage screen
-    if (action === "start-draw") {
-      liveDrawState = {
-        isDrawing: true,
+    // Handle non-draw actions cleanly with defined fields (never undefined)
+    if (action === "start-draw" || action === "reset") {
+      return NextResponse.json({
+        success: true,
+        currentWinners: [],
+        winners: [],
         winner: null,
-        winnerPhoneMasked: null,
-        winnerRowIndex: null,
         prize,
-        drawnAt: null,
-        updatedAt: new Date().toISOString(),
-      };
-      return NextResponse.json({ success: true, ...liveDrawState });
+      });
     }
 
-    // 2. Reset TV stage screen
-    if (action === "reset") {
-      liveDrawState = {
-        isDrawing: false,
+    if (action === "mark-absent" && winnerRowIndex) {
+      const sheets = await getSheetsInstance();
+      const sheetTitle = await resolveSheetTitle(sheets);
+      const headerRes = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `'${sheetTitle}'!A1:Z1`,
+      });
+      const { winnerCol, prizeCol } = detectColumnIndexes(
+        headerRes.data.values?.[0] || []
+      );
+      const startCol = indexToColumnLetter(winnerCol);
+      const endCol = indexToColumnLetter(prizeCol);
+
+      await sheets.spreadsheets.values.update({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `'${sheetTitle}'!${startCol}${winnerRowIndex}:${endCol}${winnerRowIndex}`,
+        valueInputOption: "USER_ENTERED",
+        requestBody: {
+          values: [["ABSENT", `${prize} (ABSENT)`]],
+        },
+      });
+
+      return NextResponse.json({
+        success: true,
+        currentWinners: [],
+        winners: [],
         winner: null,
-        winnerPhoneMasked: null,
-        winnerRowIndex: null,
-        prize: liveDrawState.prize,
-        drawnAt: null,
-        updatedAt: new Date().toISOString(),
-      };
-      return NextResponse.json({ success: true, ...liveDrawState });
+      });
     }
 
-    // 3. Mark drawn winner as ABSENT in Google Sheet (Cols G & H)
-    if (action === "mark-absent") {
-      const targetRow = winnerRowIndex || liveDrawState.winnerRowIndex;
-      if (targetRow) {
-        const sheets = await getSheetsInstance();
-        const sheetTitle = await resolveSheetTitle(sheets);
-        const headerRes = await sheets.spreadsheets.values.get({
-          spreadsheetId: SPREADSHEET_ID,
-          range: `'${sheetTitle}'!A1:Z1`,
-        });
-        const { winnerCol, prizeCol } = detectColumnIndexes(
-          headerRes.data.values?.[0] || []
-        );
-        const startCol = indexToColumnLetter(winnerCol);
-        const endCol = indexToColumnLetter(prizeCol);
-
-        await sheets.spreadsheets.values.update({
-          spreadsheetId: SPREADSHEET_ID,
-          range: `'${sheetTitle}'!${startCol}${targetRow}:${endCol}${targetRow}`,
-          valueInputOption: "USER_ENTERED",
-          requestBody: {
-            values: [["ABSENT", `${liveDrawState.prize} (ABSENT)`]],
-          },
-        });
-      }
-
-      liveDrawState = {
-        isDrawing: false,
-        winner: null,
-        winnerPhoneMasked: null,
-        winnerRowIndex: null,
-        prize: liveDrawState.prize,
-        drawnAt: null,
-        updatedAt: new Date().toISOString(),
-      };
-      return NextResponse.json({ success: true, status: "ABSENT" });
-    }
-
-    // 4. Draw a verified ("CLAIMED") winner from Google Sheet
+    // Draw verified ("CLAIMED") winner(s) from Google Sheet
     const sheets = await getSheetsInstance();
     const sheetTitle = await resolveSheetTitle(sheets);
     const response = await sheets.spreadsheets.values.get({
@@ -267,6 +171,8 @@ export async function POST(req: Request) {
     const dataRows = allRows.slice(1);
     const { nameCol, phoneCol, winnerCol, prizeCol, checkinCol } =
       detectColumnIndexes(headers);
+
+    const allowRepeat = Boolean(allowRepeatWinners || grandPrizeMode);
 
     const eligibleCandidates = dataRows
       .map((row, idx) => {
@@ -293,11 +199,10 @@ export async function POST(req: Request) {
         (c) =>
           c.isCheckedIn &&
           c.name !== "" &&
-          (allowRepeatWinners || !c.alreadyWon)
+          (allowRepeat || !c.alreadyWon)
       );
 
     if (eligibleCandidates.length === 0) {
-      liveDrawState.isDrawing = false;
       return NextResponse.json(
         {
           error:
@@ -307,41 +212,50 @@ export async function POST(req: Request) {
       );
     }
 
-    const randomIndex = crypto.randomInt(0, eligibleCandidates.length);
-    const selected = eligibleCandidates[randomIndex];
-    const maskedPhone = maskPhone(selected.phone);
-    const drawnAt = new Date().toISOString();
+    // Pick `drawCount` unique winners from eligible pool
+    const drawCount = Math.min(
+      Math.max(1, Number(count) || 1),
+      eligibleCandidates.length
+    );
+    const pool = [...eligibleCandidates];
+    const selectedWinners: typeof eligibleCandidates = [];
+
+    for (let i = 0; i < drawCount; i++) {
+      const idx = crypto.randomInt(0, pool.length);
+      selectedWinners.push(pool[idx]);
+      pool.splice(idx, 1);
+    }
 
     const winnerColLetter = indexToColumnLetter(winnerCol); // Column G
     const prizeColLetter = indexToColumnLetter(prizeCol);   // Column H
 
-    // Record WINNER (Col G) & PRIZE (Col H) in Google Sheet
-    await sheets.spreadsheets.values.update({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!${winnerColLetter}${selected.rowIndex}:${prizeColLetter}${selected.rowIndex}`,
-      valueInputOption: "USER_ENTERED",
-      requestBody: {
-        values: [["WINNER", prize]],
-      },
-    });
+    // Write WINNER (Col G) & PRIZE (Col H) to Google Sheet for each drawn winner
+    await Promise.all(
+      selectedWinners.map((w) =>
+        sheets.spreadsheets.values.update({
+          spreadsheetId: SPREADSHEET_ID,
+          range: `'${sheetTitle}'!${winnerColLetter}${w.rowIndex}:${prizeColLetter}${w.rowIndex}`,
+          valueInputOption: "USER_ENTERED",
+          requestBody: {
+            values: [["WINNER", prize]],
+          },
+        })
+      )
+    );
 
-    liveDrawState = {
-      isDrawing: false,
-      winner: selected.name,
-      winnerPhoneMasked: maskedPhone,
-      winnerRowIndex: selected.rowIndex,
-      prize,
-      drawnAt,
-      updatedAt: drawnAt,
-    };
+    const winnerNames = selectedWinners.map((w) => w.name);
+    const primary = selectedWinners[0];
 
     return NextResponse.json({
       success: true,
-      winner: selected.name,
-      winnerPhoneMasked: maskedPhone,
-      winnerRowIndex: selected.rowIndex,
+      // Both array & singular keys so frontend setDoc() never receives undefined
+      currentWinners: winnerNames,
+      winners: winnerNames,
+      winner: primary.name,
+      winnerPhoneMasked: maskPhone(primary.phone),
+      winnerRowIndex: primary.rowIndex,
       prize,
-      remainingPool: eligibleCandidates.length - 1,
+      remainingPool: eligibleCandidates.length - selectedWinners.length,
     });
   } catch (error: unknown) {
     console.error("Draw Winner Error:", error);
