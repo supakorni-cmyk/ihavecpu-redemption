@@ -1,8 +1,6 @@
 // app/api/event-verify/route.ts
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
-import { db } from "@/lib/firebase";
-import { doc, setDoc } from "firebase/firestore";
 
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
@@ -17,7 +15,6 @@ type CachedSheetData = {
 let sheetCache: CachedSheetData | null = null;
 const CACHE_TTL_MS = 5000;
 
-// Exponential backoff wrapper for Google Sheets 429 rate-limits / transient 503s
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
   let attempt = 0;
   while (true) {
@@ -77,7 +74,7 @@ function indexToColumnLetter(index: number): string {
 
 async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   if (!SPREADSHEET_ID) {
-    throw new Error("Missing GOOGLE_SHEET_ID environment variable");
+    throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
   }
 
   const meta = await withRetry(() =>
@@ -89,7 +86,9 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
 
   const allSheets = meta.data.sheets || [];
   const matchedSheet =
-    allSheets.find((s) => s.properties?.sheetId === TARGET_GID) || allSheets[0];
+    allSheets.find((s) => s.properties?.sheetId === TARGET_GID) ||
+    allSheets.find((s) => s.properties?.title === "Form Responses") ||
+    allSheets[0];
 
   const title = matchedSheet?.properties?.title;
   if (!title) {
@@ -124,6 +123,8 @@ async function getCachedSheetRows(
   return sheetCache;
 }
 
+// Column mapping matching Form Responses & draw-winner/route.ts:
+// B(1): Name | E(4): Phone | F(5): Email | H(7): Winner | I(8): Prize | J(9): Claim Status
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
@@ -143,14 +144,24 @@ function detectColumnIndexes(headers: string[]) {
       h.includes("โทร")
   );
 
+  const emailIdx = lowerHeaders.findIndex(
+    (h) => h.includes("email") || h.includes("e-mail") || h.includes("อีเมล")
+  );
+
   const statusIdx = lowerHeaders.findIndex(
-    (h) => h.includes("status") || h.includes("claim") || h.includes("สถานะ")
+    (h) =>
+      h.includes("check in") ||
+      h.includes("checkin") ||
+      h.includes("claim") ||
+      h.includes("status") ||
+      h.includes("สถานะ")
   );
 
   return {
-    nameCol: nameIdx !== -1 ? nameIdx : 1,
-    phoneCol: phoneIdx !== -1 ? phoneIdx : 3,
-    statusCol: statusIdx !== -1 ? statusIdx : 10,
+    nameCol: nameIdx !== -1 ? nameIdx : 1,         // Column B
+    phoneCol: phoneIdx !== -1 ? phoneIdx : 4,      // Column E
+    emailCol: emailIdx !== -1 ? emailIdx : 5,      // Column F
+    statusCol: statusIdx !== -1 ? statusIdx : 9,   // Column J
   };
 }
 
@@ -193,7 +204,8 @@ export async function GET(req: Request) {
 
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
-    const { nameCol, phoneCol, statusCol } = detectColumnIndexes(headers);
+    const { nameCol, phoneCol, emailCol, statusCol } =
+      detectColumnIndexes(headers);
 
     const matches: Array<{
       found: boolean;
@@ -208,11 +220,12 @@ export async function GET(req: Request) {
     for (let i = 0; i < dataRows.length; i++) {
       const row = dataRows[i] || [];
 
-      const emailCell = row.find(
-        (cell) => typeof cell === "string" && cell.includes("@")
-      );
-      const rowEmail = emailCell?.toLowerCase().trim() || "";
-      const rowName = String(row[nameCol] || row[1] || "").trim();
+      const rawEmailCell =
+        row[emailCol] ||
+        row.find((cell) => typeof cell === "string" && cell.includes("@")) ||
+        "";
+      const rowEmail = String(rawEmailCell).toLowerCase().trim();
+      const rowName = String(row[nameCol] || "").trim();
       const rowPhoneRaw = String(row[phoneCol] || "").trim();
       const rowPhoneNormalized = normalizePhone(rowPhoneRaw);
 
@@ -222,16 +235,8 @@ export async function GET(req: Request) {
         isMatch = rowEmail === normalizedText;
       } else if (isPhoneSearch) {
         isMatch =
-          (rowPhoneNormalized.length >= 9 &&
-            rowPhoneNormalized === normalizedQueryPhone) ||
-          row.some((cell) => {
-            const cellStr = String(cell || "");
-            return (
-              !cellStr.includes("@") &&
-              /^[\d\s\-+()]+$/.test(cellStr) &&
-              normalizePhone(cellStr) === normalizedQueryPhone
-            );
-          });
+          rowPhoneNormalized.length >= 9 &&
+          rowPhoneNormalized === normalizedQueryPhone;
       } else {
         const normalizedRowName = rowName.toLowerCase().replace(/\s+/g, " ");
         isMatch =
@@ -242,6 +247,7 @@ export async function GET(req: Request) {
 
       if (isMatch) {
         const rowIndex = i + 2;
+        const rawStatus = String(row[statusCol] || "").trim();
         matches.push({
           found: true,
           rowIndex,
@@ -249,7 +255,7 @@ export async function GET(req: Request) {
           email: rowEmail || "N/A",
           name: rowName || "N/A",
           phone: rowPhoneRaw || "N/A",
-          status: row[statusCol] || "NOT CLAIMED",
+          status: rawStatus ? rawStatus.toUpperCase() : "NOT CLAIMED",
         });
 
         if (rawQuery.includes("@") || isPhoneSearch || matches.length >= 10) {
@@ -278,13 +284,11 @@ export async function GET(req: Request) {
   }
 }
 
-// MARK AS CLAIMED & NOTIFY USER SCREEN
+// MARK AS CLAIMED IN GOOGLE SHEETS (ZERO FIREBASE)
 export async function POST(req: Request) {
   try {
     const body = await req.json();
     const { rowIndex } = body;
-    let resolvedEmail: string | undefined = body.email;
-    let resolvedName: string | undefined = body.name;
 
     if (!rowIndex) {
       return NextResponse.json(
@@ -299,18 +303,17 @@ export async function POST(req: Request) {
 
     const headers = allRows[0] || [];
     const targetRow = allRows[rowIndex - 1] || [];
-    const { nameCol, statusCol } = detectColumnIndexes(headers);
-    const statusColLetter = indexToColumnLetter(statusCol);
+    const { emailCol, statusCol } = detectColumnIndexes(headers);
+    const statusColLetter = indexToColumnLetter(statusCol); // Column J
 
+    let resolvedEmail: string | undefined = body.email;
     if (!resolvedEmail || resolvedEmail === "N/A") {
-      const emailCell = targetRow.find(
-        (cell) => typeof cell === "string" && cell.includes("@")
-      );
-      if (emailCell) resolvedEmail = emailCell.trim();
-    }
-    if (!resolvedName || resolvedName === "N/A") {
-      resolvedName =
-        targetRow[nameCol] || targetRow[1] || targetRow[2] || "Attendee";
+      const emailCell =
+        targetRow[emailCol] ||
+        targetRow.find(
+          (cell) => typeof cell === "string" && cell.includes("@")
+        );
+      if (emailCell) resolvedEmail = String(emailCell).trim();
     }
 
     // 1. Update Google Sheets with automatic retry protection
@@ -325,37 +328,20 @@ export async function POST(req: Request) {
       })
     );
 
-    // 2. Immediately update in-memory cache so other staff lanes see "CLAIMED" right away
+    // 2. Immediately update in-memory cache so all 5 staff lanes & attendee polls see "CLAIMED" right away
     if (sheetCache && sheetCache.allRows[rowIndex - 1]) {
       sheetCache.allRows[rowIndex - 1][statusCol] = "CLAIMED";
     }
 
-    // 3. Push real-time update to Firestore
     const checkinId =
       resolvedEmail && resolvedEmail !== "N/A"
         ? resolvedEmail.toLowerCase().trim()
         : `row-${rowIndex}`;
 
-    try {
-      await setDoc(
-        doc(db, "checkins", checkinId),
-        {
-          checkinId,
-          email: resolvedEmail || "N/A",
-          name: resolvedName || "Attendee",
-          status: "CLAIMED",
-          verifiedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-    } catch (firestoreErr) {
-      console.error("Firestore sync warning:", firestoreErr);
-    }
-
     return NextResponse.json({
       success: true,
       checkinId,
-      email: resolvedEmail,
+      email: resolvedEmail || "N/A",
       message: "Marked as claimed successfully!",
     });
   } catch (error: unknown) {
