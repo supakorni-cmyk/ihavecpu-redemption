@@ -3,8 +3,6 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { useSession, signIn } from "next-auth/react";
-import { db } from "@/lib/firebase";
-import { doc, onSnapshot } from "firebase/firestore";
 import QRCode from "qrcode";
 
 const GOOGLE_FORM_REGISTER_URL = "https://forms.gle/CgAFzsogjZd13Hd17";
@@ -130,40 +128,15 @@ export default function EventCheckInPage() {
     };
   }, [attendee]);
 
-  // Real-time Firestore listener + 15-second backup poll while waiting on QR screen
+  // Poll /api/event-verify every 4 seconds while waiting on QR screen (Zero Firebase)
   useEffect(() => {
     if (!attendee?.checkinId || attendee.status === "CLAIMED") return;
 
-    const docId = attendee.checkinId;
     const pollQuery =
       attendee.email && attendee.email !== "N/A"
         ? attendee.email
         : activeQuery || attendee.name;
 
-    const markClaimed = (name?: string, timestamp?: string) => {
-      setAttendee((prev) =>
-        prev ? { ...prev, status: "CLAIMED", name: name || prev.name } : null
-      );
-      setVerifiedAt(timestamp || new Date().toISOString());
-    };
-
-    // 1. Instant Firestore listener
-    const unsub = onSnapshot(
-      doc(db, "checkins", docId),
-      (docSnap) => {
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          if (data.status === "CLAIMED") {
-            markClaimed(data.name, data.verifiedAt);
-          }
-        }
-      },
-      (err) => {
-        console.warn("Firestore listener fallback active:", err.message);
-      }
-    );
-
-    // 2. Backup Google Sheets poll every 15 seconds until claimed
     const pollInterval = setInterval(async () => {
       if (!pollQuery) return;
       try {
@@ -174,17 +147,19 @@ export default function EventCheckInPage() {
         if (!res.ok) return;
         const data = await res.json();
         if (data.found && data.status === "CLAIMED") {
-          markClaimed(data.name);
+          setAttendee((prev) =>
+            prev
+              ? { ...prev, status: "CLAIMED", name: data.name || prev.name }
+              : null
+          );
+          setVerifiedAt(new Date().toISOString());
         }
       } catch {
         // Ignore transient network errors during polling
       }
-    }, 15000);
+    }, 4000);
 
-    return () => {
-      unsub();
-      clearInterval(pollInterval);
-    };
+    return () => clearInterval(pollInterval);
   }, [
     attendee?.checkinId,
     attendee?.status,
@@ -209,7 +184,7 @@ export default function EventCheckInPage() {
   };
 
   // ============================================================================
-  // VIEW 1: VERIFIED / CLAIMED SCREEN (Switched automatically in real-time)
+  // VIEW 1: VERIFIED / CLAIMED SCREEN (Switched automatically once staff scans)
   // ============================================================================
   if (attendee && attendee.status === "CLAIMED") {
     return (
@@ -252,7 +227,7 @@ export default function EventCheckInPage() {
               ยืนยันตัวตนและรับสิทธิ์สำเร็จ! 🎉
             </p>
             <p className="text-xs text-gray-300">
-              iHAVECPU EVENT PASS
+              iHAVECPU CHIANG MAI — Event Pass
             </p>
             {verifiedAt && (
               <p className="text-xs text-gray-400 pt-2 border-t border-white/10 font-mono">
@@ -285,7 +260,7 @@ export default function EventCheckInPage() {
       <main className="min-h-screen bg-gradient-to-b from-red-950/60 via-gray-900 to-gray-950 flex flex-col items-center justify-center p-5 text-white select-none">
         <div className="w-full max-w-md bg-white/10 backdrop-blur-xl border border-white/20 rounded-3xl p-8 shadow-2xl text-center">
           <span className="inline-block px-4 py-1 rounded-full bg-red-600 text-white text-xs font-bold uppercase tracking-widest mb-3 shadow">
-            iHAVECPU EVENT PASS
+            iHAVECPU CHIANG MAI
           </span>
 
           <h1 className="text-2xl font-extrabold text-white mb-1">
@@ -349,7 +324,7 @@ export default function EventCheckInPage() {
           <h1 className="text-3xl font-extrabold tracking-tight text-white">
             iHAVECPU
           </h1>
-          <p className="text-lg font-bold text-red-500">EVENT PASS</p>
+          <p className="text-lg font-bold text-red-500">CHIANG MAI</p>
           <p className="text-sm text-gray-300 mt-2">
             กรอกอีเมล ชื่อ-นามสกุล หรือเบอร์โทรศัพท์ที่ใช้ลงทะเบียนเพื่อรับ QR Code
           </p>

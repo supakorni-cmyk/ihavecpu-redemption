@@ -1,7 +1,6 @@
 // app/api/event-verify/route.ts
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
-import { adminDb } from "@/lib/firebase-admin";
 
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
@@ -123,9 +122,6 @@ async function getCachedSheetRows(
   return sheetCache;
 }
 
-// Exact column mapping for your "Form Responses" sheet:
-// A(0): Timestamp | B(1): ชื่อ-นามสกุล | C(2): เพศ | D(3): อายุ | E(4): เบอร์โทร
-// F(5): อีเมล์ | G(6): WINNER | H(7): PRIZE | I(8): CHECK IN
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
@@ -159,10 +155,10 @@ function detectColumnIndexes(headers: string[]) {
   );
 
   return {
-    nameCol: nameIdx !== -1 ? nameIdx : 1,         // Column B
-    phoneCol: phoneIdx !== -1 ? phoneIdx : 4,      // Column E
-    emailCol: emailIdx !== -1 ? emailIdx : 5,      // Column F
-    checkinCol: checkinIdx !== -1 ? checkinIdx : 8 // Column I (CHECK IN)
+    nameCol: nameIdx !== -1 ? nameIdx : 1,
+    phoneCol: phoneIdx !== -1 ? phoneIdx : 4,
+    emailCol: emailIdx !== -1 ? emailIdx : 5,
+    checkinCol: checkinIdx !== -1 ? checkinIdx : 8,
   };
 }
 
@@ -288,8 +284,6 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const { rowIndex } = body;
-    let resolvedEmail: string | undefined = body.email;
-    let resolvedName: string | undefined = body.name;
 
     if (!rowIndex) {
       return NextResponse.json(
@@ -303,23 +297,9 @@ export async function POST(req: Request) {
     const { sheetTitle, allRows } = cached;
 
     const headers = allRows[0] || [];
-    const targetRow = allRows[rowIndex - 1] || [];
-    const { nameCol, emailCol, checkinCol } = detectColumnIndexes(headers);
-    const checkinColLetter = indexToColumnLetter(checkinCol); // Column I
+    const { checkinCol } = detectColumnIndexes(headers);
+    const checkinColLetter = indexToColumnLetter(checkinCol);
 
-    if (!resolvedEmail || resolvedEmail === "N/A") {
-      const emailCell =
-        targetRow[emailCol] ||
-        targetRow.find(
-          (cell) => typeof cell === "string" && cell.includes("@")
-        );
-      if (emailCell) resolvedEmail = String(emailCell).trim();
-    }
-    if (!resolvedName || resolvedName === "N/A") {
-      resolvedName = String(targetRow[nameCol] || "Attendee").trim();
-    }
-
-    // 1. Write "CLAIMED" into Column I (CHECK IN)
     await withRetry(() =>
       sheets.spreadsheets.values.update({
         spreadsheetId: SPREADSHEET_ID,
@@ -331,36 +311,12 @@ export async function POST(req: Request) {
       })
     );
 
-    // 2. Update in-memory cache immediately
     if (sheetCache && sheetCache.allRows[rowIndex - 1]) {
       sheetCache.allRows[rowIndex - 1][checkinCol] = "CLAIMED";
     }
 
-    // 3. Push real-time update to Firestore
-    const checkinId =
-      resolvedEmail && resolvedEmail !== "N/A"
-        ? resolvedEmail.toLowerCase().trim()
-        : `row-${rowIndex}`;
-
-    try {
-      await adminDb.collection("checkins").doc(checkinId).set(
-        {
-          checkinId,
-          email: resolvedEmail || "N/A",
-          name: resolvedName || "Attendee",
-          status: "CLAIMED",
-          verifiedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-    } catch (firestoreErr) {
-      console.error("Firestore sync warning:", firestoreErr);
-    }
-
     return NextResponse.json({
       success: true,
-      checkinId,
-      email: resolvedEmail,
       message: "Checked in successfully!",
     });
   } catch (error: unknown) {
