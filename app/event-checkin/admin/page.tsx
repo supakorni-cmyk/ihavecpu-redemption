@@ -1016,7 +1016,7 @@ export default function EventCheckInAdminPage() {
             </div>
             <p className="text-xs text-gray-400 mt-0.5">
               {autoClaimOnScan
-                ? "สแกน QR Code ปุ๊บ ยืนยันสิทธิ์ (CLAIMED) อัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
+                ? "สแกน QR Code ปุ๊บๆ ยืนยันสิทธิ์ ปั๊ปๆ อัตโนมัติทันทีไม่ต้องกดปุ่มซ้ำ"
                 : "สแกนแล้วแสดงข้อมูลให้เจ้าหน้าที่ตรวจสอบก่อนกดปุ่มยืนยันสิทธิ์"}
             </p>
           </div>
