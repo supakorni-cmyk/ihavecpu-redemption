@@ -1,86 +1,133 @@
-// app/api/draw-rayong-winner/route.ts
+// app/api/draw-winner/route.ts
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
+import crypto from "crypto";
 
 export async function POST(req: Request) {
   try {
     let qty = 1;
-    let prizeName = "Unknown Prize"; // <-- Default prize name
-    
+    let prizeName = "Unknown Prize";
+    let allowRepeatWinners = false;
+
     try {
       const body = await req.json();
-      if (body.qty && typeof body.qty === 'number' && body.qty > 0) {
+      if (body.qty && typeof body.qty === "number" && body.qty > 0) {
         qty = body.qty;
+      } else if (body.count && typeof body.count === "number" && body.count > 0) {
+        qty = body.count;
       }
+
       if (body.prizeName) {
-        prizeName = body.prizeName; // <-- Get prize name from body
+        prizeName = String(body.prizeName).trim();
+      } else if (body.prize) {
+        prizeName = String(body.prize).trim();
       }
-    } catch (e) {
-      // Ignore if no body is passed
+
+      if (body.allowRepeatWinners || body.grandPrizeMode) {
+        allowRepeatWinners = true;
+      }
+    } catch {
+      // Ignore if no JSON body is passed
+    }
+
+    const spreadsheetId = process.env.GOOGLE_SHEET_ID_EVENT;
+    if (!spreadsheetId) {
+      return NextResponse.json(
+        { error: "Missing GOOGLE_SHEET_ID_EVENT environment variable" },
+        { status: 500 }
+      );
     }
 
     const auth = new google.auth.GoogleAuth({
       credentials: {
         client_email: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
-        private_key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n').replace(/^"|"$/g, ''),
+        private_key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, "\n").replace(/^"|"$/g, ""),
       },
       scopes: ["https://www.googleapis.com/auth/spreadsheets"],
     });
 
     const sheets = google.sheets({ version: "v4", auth });
-    const spreadsheetId = process.env.GOOGLE_SHEET_ID_EVENT as string;
 
+    // Read columns A through J from 'Form Responses'
+    // Index mapping: B=1 (Name), H=7 (Winner Status), I=8 (Prize), J=9 (Claim Status)
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId,
-      range: "'Form Responses'!A2:K", 
+      range: "'Form Responses'!A2:J",
     });
 
     const rows = response.data.values || [];
-    const availableParticipants = [];
-    
-    for (let i = 0; i < rows.length; i++) {
-      const name = rows[i][1];
-      const winnerStatus = rows[i][8];
+    const availableParticipants: Array<{ rowIndex: number; name: string }> = [];
 
-      if (name && !winnerStatus) { 
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i] || [];
+      const name = String(row[1] || "").trim();          // Column B
+      const winnerStatus = String(row[7] || "").trim();  // Column H
+      const claimStatus = String(row[9] || "").trim();   // Column J
+
+      const isClaimed = claimStatus.toLowerCase() === "claimed";
+      const alreadyWon = winnerStatus.toLowerCase().includes("winner");
+
+      if (name && isClaimed && (allowRepeatWinners || !alreadyWon)) {
         availableParticipants.push({
           rowIndex: i + 2,
-          name: name
+          name,
         });
       }
     }
 
     if (availableParticipants.length === 0) {
-      return NextResponse.json({ error: "No participants left to draw!" }, { status: 400 });
+      return NextResponse.json(
+        { error: "No claimed participants left to draw!" },
+        { status: 400 }
+      );
     }
+
     if (availableParticipants.length < qty) {
-      return NextResponse.json({ error: `Not enough people! Only ${availableParticipants.length} left.` }, { status: 400 });
+      return NextResponse.json(
+        {
+          error: `Not enough claimed people! Only ${availableParticipants.length} left.`,
+        },
+        { status: 400 }
+      );
     }
 
-    const shuffled = availableParticipants.sort(() => 0.5 - Math.random());
-    const winners = shuffled.slice(0, qty);
+    // Cryptographically unbiased Fisher-Yates shuffle
+    const pool = [...availableParticipants];
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    const winners = pool.slice(0, qty);
 
-    // Update BOTH Column G (WINNER status) and Column H (Prize Name)
-    const updateData = winners.map(winner => ({
-      range: `'Form Responses'!I${winner.rowIndex}:J${winner.rowIndex}`, // <-- Range covers G and H
-      values: [["WINNER", prizeName]] // <-- Write both values
+    // Write "Winner" in Column H and Prize Name in Column I
+    const updateData = winners.map((winner) => ({
+      range: `'Form Responses'!H${winner.rowIndex}:I${winner.rowIndex}`,
+      values: [["Winner", prizeName]],
     }));
 
     await sheets.spreadsheets.values.batchUpdate({
       spreadsheetId,
       requestBody: {
         valueInputOption: "USER_ENTERED",
-        data: updateData
-      }
+        data: updateData,
+      },
     });
 
-    const winnerNames = winners.map(w => w.name);
-    return NextResponse.json({ winnerNames });
+    const winnerNames = winners.map((w) => w.name);
 
+    return NextResponse.json({
+      success: true,
+      winnerNames,
+      currentWinners: winnerNames,
+      winners: winnerNames,
+      winner: winnerNames[0],
+      prizeName,
+      remainingPool: availableParticipants.length - winners.length,
+    });
   } catch (error: unknown) {
     console.error("Draw Error:", error);
-    let errorMessage = "An unknown error occurred";
-    if (error instanceof Error) errorMessage = error.message;
+    const errorMessage =
+      error instanceof Error ? error.message : "An unknown error occurred";
     return NextResponse.json({ error: errorMessage }, { status: 500 });
   }
 }
