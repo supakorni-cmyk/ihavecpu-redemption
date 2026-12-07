@@ -373,7 +373,7 @@ export default function LiveEventDisplayBoard() {
                   {activeShowcasePrize.supporter && (
                     <div className="text-right mb-2 px-1">
                       <span className="text-xs font-semibold text-gray-300 italic">
-                        By {activeShowcasePrize.supporter}
+                        Support By {activeShowcasePrize.supporter}
                       </span>
                     </div>
                   )}
