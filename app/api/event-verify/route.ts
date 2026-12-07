@@ -1,8 +1,7 @@
 // app/api/event-verify/route.ts
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
-import { db } from "@/lib/firebase";
-import { doc, setDoc } from "firebase/firestore";
+import { adminDb } from "@/lib/firebase-admin";
 
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
@@ -17,7 +16,6 @@ type CachedSheetData = {
 let sheetCache: CachedSheetData | null = null;
 const CACHE_TTL_MS = 5000;
 
-// Exponential backoff wrapper for Google Sheets 429 rate-limits / transient 503s
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
   let attempt = 0;
   while (true) {
@@ -77,7 +75,7 @@ function indexToColumnLetter(index: number): string {
 
 async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   if (!SPREADSHEET_ID) {
-    throw new Error("Missing GOOGLE_SHEET_ID environment variable");
+    throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
   }
 
   const meta = await withRetry(() =>
@@ -164,7 +162,6 @@ function normalizePhone(raw: string): string {
   return digits;
 }
 
-// LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
@@ -278,7 +275,6 @@ export async function GET(req: Request) {
   }
 }
 
-// MARK AS CLAIMED & NOTIFY USER SCREEN
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -325,20 +321,19 @@ export async function POST(req: Request) {
       })
     );
 
-    // 2. Immediately update in-memory cache so other staff lanes see "CLAIMED" right away
+    // 2. Immediately update in-memory cache across all staff lanes
     if (sheetCache && sheetCache.allRows[rowIndex - 1]) {
       sheetCache.allRows[rowIndex - 1][statusCol] = "CLAIMED";
     }
 
-    // 3. Push real-time update to Firestore
+    // 3. Push real-time update to Firestore via Admin SDK
     const checkinId =
       resolvedEmail && resolvedEmail !== "N/A"
         ? resolvedEmail.toLowerCase().trim()
         : `row-${rowIndex}`;
 
     try {
-      await setDoc(
-        doc(db, "checkins", checkinId),
+      await adminDb.collection("checkins").doc(checkinId).set(
         {
           checkinId,
           email: resolvedEmail || "N/A",

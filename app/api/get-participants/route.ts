@@ -2,11 +2,9 @@
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
 
-const SPREADSHEET_ID =
-  process.env.GOOGLE_SHEET_ID_EVENT || process.env.GOOGLE_SHEET_ID;
+const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
 
-// 5-second cache to protect Google Sheets read quotas
 let cachedPool: {
   participants: string[];
   totalVerified: number;
@@ -63,9 +61,7 @@ async function getSheetsInstance() {
 
 async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   if (!SPREADSHEET_ID) {
-    throw new Error(
-      "Missing GOOGLE_SHEET_ID_EVENT or GOOGLE_SHEET_ID environment variable"
-    );
+    throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
   }
 
   const meta = await withRetry(() =>
@@ -114,6 +110,7 @@ export async function GET() {
       return NextResponse.json({
         participants: cachedPool.participants,
         totalVerified: cachedPool.totalVerified,
+        count: cachedPool.totalVerified,
       });
     }
 
@@ -132,13 +129,17 @@ export async function GET() {
     const dataRows = allRows.slice(1);
     const { nameCol, statusCol } = detectColumnIndexes(headers);
 
-    // Filter only rows verified by staff ("CLAIMED")
+    // Match rows where statusCol === "CLAIMED" OR any cell in the row equals "CLAIMED"
     const verifiedParticipants = dataRows
       .filter((row) => {
-        const status = String(row[statusCol] || "")
+        const colStatus = String(row[statusCol] || "")
           .toUpperCase()
           .trim();
-        return status === "CLAIMED";
+        if (colStatus === "CLAIMED") return true;
+
+        return row.some(
+          (cell) => String(cell || "").toUpperCase().trim() === "CLAIMED"
+        );
       })
       .map((row) => String(row[nameCol] || row[1] || "").trim())
       .filter((name) => name !== "");
@@ -152,6 +153,7 @@ export async function GET() {
     return NextResponse.json({
       participants: verifiedParticipants,
       totalVerified: verifiedParticipants.length,
+      count: verifiedParticipants.length,
     });
   } catch (error: unknown) {
     console.error("Get Verified Participants Error:", error);

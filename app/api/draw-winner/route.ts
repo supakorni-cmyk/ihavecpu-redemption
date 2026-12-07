@@ -5,11 +5,9 @@ import { adminDb } from "@/lib/firebase-admin";
 import { FieldValue } from "firebase-admin/firestore";
 import crypto from "crypto";
 
-const SPREADSHEET_ID =
-  process.env.GOOGLE_SHEET_ID_EVENT || process.env.GOOGLE_SHEET_ID;
+const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
 
-// Firestore collection & live stage state document
 const LIVE_STATE_COLLECTION = "live-event";
 const LIVE_STATE_DOC = "current";
 const WINNERS_COLLECTION = "lucky_draw_winners";
@@ -33,9 +31,7 @@ async function getSheetsInstance() {
 
 async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   if (!SPREADSHEET_ID) {
-    throw new Error(
-      "Missing GOOGLE_SHEET_ID_EVENT or GOOGLE_SHEET_ID environment variable"
-    );
+    throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
   }
 
   const meta = await sheets.spreadsheets.get({
@@ -85,7 +81,6 @@ function detectColumnIndexes(headers: string[]) {
   };
 }
 
-// Mask phone number for public stage screen (e.g., 0812345678 -> 081-XXX-5678)
 function maskPhone(raw: string): string {
   const digits = raw.replace(/\D/g, "");
   if (digits.length >= 9) {
@@ -94,7 +89,6 @@ function maskPhone(raw: string): string {
   return raw ? "***" : "N/A";
 }
 
-// GET current live draw state & past winners
 export async function GET() {
   try {
     const [stateSnap, winnersSnap] = await Promise.all([
@@ -123,7 +117,6 @@ export async function GET() {
   }
 }
 
-// POST trigger spin, draw verified winner, mark absent, or reset stage
 export async function POST(req: Request) {
   try {
     const body = await req.json();
@@ -138,7 +131,6 @@ export async function POST(req: Request) {
       .collection(LIVE_STATE_COLLECTION)
       .doc(LIVE_STATE_DOC);
 
-    // 1. Start shuffling animation on stage screen
     if (action === "start-draw") {
       await liveDocRef.set(
         {
@@ -153,7 +145,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, isDrawing: true });
     }
 
-    // 2. Reset stage screen to idle
     if (action === "reset") {
       await liveDocRef.set(
         {
@@ -167,7 +158,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true });
     }
 
-    // 3. Mark drawn winner as absent (voids win so they don't count as claimed)
     if (action === "mark-absent" && winnerDocId) {
       await adminDb.collection(WINNERS_COLLECTION).doc(winnerDocId).update({
         status: "ABSENT",
@@ -185,7 +175,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, status: "ABSENT" });
     }
 
-    // 4. Pick a verified ("CLAIMED") winner
     const [sheets, previousWinnersSnap] = await Promise.all([
       getSheetsInstance(),
       adminDb.collection(WINNERS_COLLECTION).get(),
@@ -202,7 +191,6 @@ export async function POST(req: Request) {
     const dataRows = allRows.slice(1);
     const { nameCol, phoneCol, statusCol } = detectColumnIndexes(headers);
 
-    // Track rowIndexes that already won a prize (excluding ABSENT re-draws)
     const excludedRowIndexes = new Set<number>();
     if (!allowRepeatWinners) {
       previousWinnersSnap.forEach((docSnap) => {
@@ -213,26 +201,32 @@ export async function POST(req: Request) {
       });
     }
 
-    // Build eligible pool: MUST have status === "CLAIMED"
     const eligibleCandidates = dataRows
       .map((row, idx) => {
         const rowIndex = idx + 2;
         const emailCell = row.find(
           (cell) => typeof cell === "string" && cell.includes("@")
         );
+        const colStatus = String(row[statusCol] || "")
+          .toUpperCase()
+          .trim();
+        const isClaimed =
+          colStatus === "CLAIMED" ||
+          row.some(
+            (cell) => String(cell || "").toUpperCase().trim() === "CLAIMED"
+          );
+
         return {
           rowIndex,
           name: String(row[nameCol] || row[1] || "").trim(),
           email: emailCell?.toLowerCase().trim() || "N/A",
           phone: String(row[phoneCol] || "").trim(),
-          status: String(row[statusCol] || "")
-            .toUpperCase()
-            .trim(),
+          isClaimed,
         };
       })
       .filter(
         (c) =>
-          c.status === "CLAIMED" &&
+          c.isClaimed &&
           c.name !== "" &&
           !excludedRowIndexes.has(c.rowIndex)
       );
@@ -251,13 +245,11 @@ export async function POST(req: Request) {
       );
     }
 
-    // Cryptographically unbiased random selection
     const randomIndex = crypto.randomInt(0, eligibleCandidates.length);
     const selected = eligibleCandidates[randomIndex];
     const maskedPhone = maskPhone(selected.phone);
     const drawnAt = new Date().toISOString();
 
-    // Save winner record & update live stage screen simultaneously
     const winnerRef = adminDb.collection(WINNERS_COLLECTION).doc();
     await Promise.all([
       winnerRef.set({
