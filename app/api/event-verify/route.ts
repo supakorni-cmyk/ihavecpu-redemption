@@ -1,49 +1,16 @@
-// app/api/event-verify/route.ts
+// app/api/draw-winner/route.ts
 import { google } from "googleapis";
 import { NextResponse } from "next/server";
+import { adminDb } from "@/lib/firebase-admin";
+import { FieldValue } from "firebase-admin/firestore";
+import crypto from "crypto";
 
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
 const TARGET_GID = 1030331899;
 
-// 5-second in-memory cache to protect Google Sheets read quotas across 5 staff lanes
-type CachedSheetData = {
-  sheetTitle: string;
-  allRows: string[][];
-  fetchedAt: number;
-};
-
-let sheetCache: CachedSheetData | null = null;
-const CACHE_TTL_MS = 5000;
-
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
-  let attempt = 0;
-  while (true) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      attempt++;
-      const status =
-        typeof err === "object" && err !== null && "code" in err
-          ? Number((err as { code?: number | string }).code)
-          : undefined;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isRetryable =
-        status === 429 ||
-        status === 503 ||
-        status === 500 ||
-        msg.includes("Quota exceeded") ||
-        msg.includes("Rate Limit") ||
-        msg.includes("ECONNRESET");
-
-      if (!isRetryable || attempt >= maxRetries) {
-        throw err;
-      }
-
-      const delayMs = 400 * Math.pow(2, attempt - 1) + Math.random() * 200;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-}
+const LIVE_STATE_COLLECTION = "live-event";
+const LIVE_STATE_DOC = "current";
+const WINNERS_COLLECTION = "lucky_draw_winners";
 
 async function getSheetsInstance() {
   const formatPrivateKey = (key: string | undefined) => {
@@ -56,6 +23,7 @@ async function getSheetsInstance() {
       client_email: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
       private_key: formatPrivateKey(process.env.GOOGLE_PRIVATE_KEY),
     },
+    // Read + Write scope so we can record WINNER (Col G) & PRIZE (Col H) in the sheet
     scopes: ["https://www.googleapis.com/auth/spreadsheets"],
   });
 
@@ -77,12 +45,10 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
     throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
   }
 
-  const meta = await withRetry(() =>
-    sheets.spreadsheets.get({
-      spreadsheetId: SPREADSHEET_ID,
-      fields: "sheets.properties(sheetId,title)",
-    })
-  );
+  const meta = await sheets.spreadsheets.get({
+    spreadsheetId: SPREADSHEET_ID,
+    fields: "sheets.properties(sheetId,title)",
+  });
 
   const allSheets = meta.data.sheets || [];
   const matchedSheet =
@@ -98,33 +64,8 @@ async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
   return title;
 }
 
-async function getCachedSheetRows(
-  sheets: ReturnType<typeof google.sheets>,
-  forceRefresh = false
-): Promise<CachedSheetData> {
-  const now = Date.now();
-  if (!forceRefresh && sheetCache && now - sheetCache.fetchedAt < CACHE_TTL_MS) {
-    return sheetCache;
-  }
-
-  const sheetTitle = sheetCache?.sheetTitle || (await resolveSheetTitle(sheets));
-  const response = await withRetry(() =>
-    sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A1:Z`,
-    })
-  );
-
-  sheetCache = {
-    sheetTitle,
-    allRows: response.data.values || [],
-    fetchedAt: now,
-  };
-  return sheetCache;
-}
-
-// Column mapping matching Form Responses & draw-winner/route.ts:
-// B(1): Name | E(4): Phone | F(5): Email | H(7): Winner | I(8): Prize | J(9): Claim Status
+// Exact mapping for your Form Responses sheet:
+// B(1): Name | E(4): Phone | F(5): Email | G(6): WINNER | H(7): PRIZE | I(8): CHECK IN
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
@@ -148,12 +89,15 @@ function detectColumnIndexes(headers: string[]) {
     (h) => h.includes("email") || h.includes("e-mail") || h.includes("อีเมล")
   );
 
-  const statusIdx = lowerHeaders.findIndex(
+  const winnerIdx = lowerHeaders.findIndex((h) => h === "winner" || h.includes("winner"));
+  const prizeIdx = lowerHeaders.findIndex((h) => h === "prize" || h.includes("prize"));
+
+  const checkinIdx = lowerHeaders.findIndex(
     (h) =>
       h.includes("check in") ||
       h.includes("checkin") ||
-      h.includes("claim") ||
       h.includes("status") ||
+      h.includes("claim") ||
       h.includes("สถานะ")
   );
 
@@ -161,193 +105,255 @@ function detectColumnIndexes(headers: string[]) {
     nameCol: nameIdx !== -1 ? nameIdx : 1,         // Column B
     phoneCol: phoneIdx !== -1 ? phoneIdx : 4,      // Column E
     emailCol: emailIdx !== -1 ? emailIdx : 5,      // Column F
-    statusCol: statusIdx !== -1 ? statusIdx : 9,   // Column J
+    winnerCol: winnerIdx !== -1 ? winnerIdx : 6,   // Column G (WINNER)
+    prizeCol: prizeIdx !== -1 ? prizeIdx : 7,      // Column H (PRIZE)
+    checkinCol: checkinIdx !== -1 ? checkinIdx : 8 // Column I (CHECK IN)
   };
 }
 
-function normalizePhone(raw: string): string {
-  let digits = raw.replace(/\D/g, "");
-  if (digits.startsWith("66") && digits.length >= 11) {
-    digits = "0" + digits.slice(2);
-  } else if (digits.length === 9 && !digits.startsWith("0")) {
-    digits = "0" + digits;
+function maskPhone(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length >= 9) {
+    return `${digits.slice(0, 3)}-XXX-${digits.slice(-4)}`;
   }
-  return digits;
+  return raw ? "***" : "N/A";
 }
 
-// LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
-export async function GET(req: Request) {
+export async function GET() {
   try {
-    const { searchParams } = new URL(req.url);
-    const rawQuery = (
-      searchParams.get("query") ||
-      searchParams.get("email") ||
-      ""
-    ).trim();
+    const [stateSnap, winnersSnap] = await Promise.all([
+      adminDb.collection(LIVE_STATE_COLLECTION).doc(LIVE_STATE_DOC).get(),
+      adminDb
+        .collection(WINNERS_COLLECTION)
+        .orderBy("drawnAt", "desc")
+        .limit(50)
+        .get(),
+    ]);
 
-    if (!rawQuery) {
-      return NextResponse.json(
-        { error: "Please provide an email, name, or phone number" },
-        { status: 400 }
-      );
-    }
-
-    const normalizedText = rawQuery.toLowerCase().replace(/\s+/g, " ");
-    const normalizedQueryPhone = normalizePhone(rawQuery);
-    const isPhoneSearch =
-      !rawQuery.includes("@") &&
-      normalizedQueryPhone.length >= 9 &&
-      /^[\d\s\-+()]+$/.test(rawQuery);
-
-    const sheets = await getSheetsInstance();
-    const { allRows } = await getCachedSheetRows(sheets);
-
-    const headers = allRows[0] || [];
-    const dataRows = allRows.slice(1);
-    const { nameCol, phoneCol, emailCol, statusCol } =
-      detectColumnIndexes(headers);
-
-    const matches: Array<{
-      found: boolean;
-      rowIndex: number;
-      checkinId: string;
-      email: string;
-      name: string;
-      phone: string;
-      status: string;
-    }> = [];
-
-    for (let i = 0; i < dataRows.length; i++) {
-      const row = dataRows[i] || [];
-
-      const rawEmailCell =
-        row[emailCol] ||
-        row.find((cell) => typeof cell === "string" && cell.includes("@")) ||
-        "";
-      const rowEmail = String(rawEmailCell).toLowerCase().trim();
-      const rowName = String(row[nameCol] || "").trim();
-      const rowPhoneRaw = String(row[phoneCol] || "").trim();
-      const rowPhoneNormalized = normalizePhone(rowPhoneRaw);
-
-      let isMatch = false;
-
-      if (rawQuery.includes("@")) {
-        isMatch = rowEmail === normalizedText;
-      } else if (isPhoneSearch) {
-        isMatch =
-          rowPhoneNormalized.length >= 9 &&
-          rowPhoneNormalized === normalizedQueryPhone;
-      } else {
-        const normalizedRowName = rowName.toLowerCase().replace(/\s+/g, " ");
-        isMatch =
-          normalizedRowName.length > 0 &&
-          (normalizedRowName === normalizedText ||
-            normalizedRowName.includes(normalizedText));
-      }
-
-      if (isMatch) {
-        const rowIndex = i + 2;
-        const rawStatus = String(row[statusCol] || "").trim();
-        matches.push({
-          found: true,
-          rowIndex,
-          checkinId: rowEmail || `row-${rowIndex}`,
-          email: rowEmail || "N/A",
-          name: rowName || "N/A",
-          phone: rowPhoneRaw || "N/A",
-          status: rawStatus ? rawStatus.toUpperCase() : "NOT CLAIMED",
-        });
-
-        if (rawQuery.includes("@") || isPhoneSearch || matches.length >= 10) {
-          break;
-        }
-      }
-    }
-
-    if (matches.length === 0) {
-      return NextResponse.json({
-        found: false,
-        matches: [],
-        message: "User registration not found.",
-      });
-    }
+    const winners = winnersSnap.docs.map((d) => ({
+      id: d.id,
+      ...d.data(),
+    }));
 
     return NextResponse.json({
-      ...matches[0],
-      matches,
+      state: stateSnap.exists ? stateSnap.data() : { isDrawing: false },
+      winners,
     });
   } catch (error: unknown) {
-    console.error("Event Lookup Error:", error);
+    console.error("Get Draw State Error:", error);
     const message =
-      error instanceof Error ? error.message : "Failed to lookup attendee";
+      error instanceof Error ? error.message : "Failed to load draw state";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
 
-// MARK AS CLAIMED IN GOOGLE SHEETS (ZERO FIREBASE)
 export async function POST(req: Request) {
   try {
     const body = await req.json();
-    const { rowIndex } = body;
+    const {
+      action = "draw",
+      prize = "Lucky Draw Prize",
+      allowRepeatWinners = false,
+      winnerDocId,
+      winnerRowIndex,
+    } = body;
 
-    if (!rowIndex) {
+    const liveDocRef = adminDb
+      .collection(LIVE_STATE_COLLECTION)
+      .doc(LIVE_STATE_DOC);
+
+    // 1. Start shuffling animation on stage screen
+    if (action === "start-draw") {
+      await liveDocRef.set(
+        {
+          isDrawing: true,
+          prize,
+          winner: null,
+          winnerPhoneMasked: null,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      return NextResponse.json({ success: true, isDrawing: true });
+    }
+
+    // 2. Reset stage screen to idle
+    if (action === "reset") {
+      await liveDocRef.set(
+        {
+          isDrawing: false,
+          winner: null,
+          winnerPhoneMasked: null,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      return NextResponse.json({ success: true });
+    }
+
+    // 3. Mark drawn winner as ABSENT in both Firestore & Google Sheet (Cols G & H)
+    if (action === "mark-absent") {
+      if (winnerDocId) {
+        await adminDb.collection(WINNERS_COLLECTION).doc(winnerDocId).update({
+          status: "ABSENT",
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
+      if (winnerRowIndex) {
+        const sheets = await getSheetsInstance();
+        const sheetTitle = await resolveSheetTitle(sheets);
+        const headerRes = await sheets.spreadsheets.values.get({
+          spreadsheetId: SPREADSHEET_ID,
+          range: `'${sheetTitle}'!A1:Z1`,
+        });
+        const { winnerCol, prizeCol } = detectColumnIndexes(
+          headerRes.data.values?.[0] || []
+        );
+        const startCol = indexToColumnLetter(winnerCol);
+        const endCol = indexToColumnLetter(prizeCol);
+
+        await sheets.spreadsheets.values.update({
+          spreadsheetId: SPREADSHEET_ID,
+          range: `'${sheetTitle}'!${startCol}${winnerRowIndex}:${endCol}${winnerRowIndex}`,
+          valueInputOption: "USER_ENTERED",
+          requestBody: {
+            values: [["ABSENT", `${prize} (ABSENT)`]],
+          },
+        });
+      }
+
+      await liveDocRef.set(
+        {
+          isDrawing: false,
+          winner: null,
+          winnerPhoneMasked: null,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      return NextResponse.json({ success: true, status: "ABSENT" });
+    }
+
+    // 4. Draw a verified ("CLAIMED") winner from Google Sheet
+    const sheets = await getSheetsInstance();
+    const sheetTitle = await resolveSheetTitle(sheets);
+    const response = await sheets.spreadsheets.values.get({
+      spreadsheetId: SPREADSHEET_ID,
+      range: `'${sheetTitle}'!A1:Z`,
+    });
+
+    const allRows = response.data.values || [];
+    const headers = allRows[0] || [];
+    const dataRows = allRows.slice(1);
+    const { nameCol, phoneCol, emailCol, winnerCol, prizeCol, checkinCol } =
+      detectColumnIndexes(headers);
+
+    // Filter eligible pool:
+    // - Column I (CHECK IN) === "CLAIMED"
+    // - Column G (WINNER) is not already marked "WINNER" (unless allowRepeatWinners is true)
+    const eligibleCandidates = dataRows
+      .map((row, idx) => {
+        const rowIndex = idx + 2;
+        const checkinVal = String(row[checkinCol] || "")
+          .toUpperCase()
+          .trim();
+        const winnerVal = String(row[winnerCol] || "")
+          .toUpperCase()
+          .trim();
+
+        return {
+          rowIndex,
+          name: String(row[nameCol] || "").trim(),
+          email: String(row[emailCol] || "").toLowerCase().trim() || "N/A",
+          phone: String(row[phoneCol] || "").trim(),
+          isCheckedIn:
+            checkinVal === "CLAIMED" ||
+            checkinVal === "CHECKED IN" ||
+            checkinVal === "YES",
+          alreadyWon: winnerVal === "WINNER",
+        };
+      })
+      .filter(
+        (c) =>
+          c.isCheckedIn &&
+          c.name !== "" &&
+          (allowRepeatWinners || !c.alreadyWon)
+      );
+
+    if (eligibleCandidates.length === 0) {
+      await liveDocRef.set(
+        { isDrawing: false, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
       return NextResponse.json(
-        { error: "Row index is required" },
+        {
+          error:
+            "ไม่พบรายชื่อผู้เข้าร่วมที่เช็คอินแล้ว (CHECK IN) และยังไม่เคยได้รับรางวัล",
+        },
         { status: 400 }
       );
     }
 
-    const sheets = await getSheetsInstance();
-    const cached = await getCachedSheetRows(sheets);
-    const { sheetTitle, allRows } = cached;
+    // Cryptographically random winner selection
+    const randomIndex = crypto.randomInt(0, eligibleCandidates.length);
+    const selected = eligibleCandidates[randomIndex];
+    const maskedPhone = maskPhone(selected.phone);
+    const drawnAt = new Date().toISOString();
 
-    const headers = allRows[0] || [];
-    const targetRow = allRows[rowIndex - 1] || [];
-    const { emailCol, statusCol } = detectColumnIndexes(headers);
-    const statusColLetter = indexToColumnLetter(statusCol); // Column J
+    const winnerColLetter = indexToColumnLetter(winnerCol); // Column G
+    const prizeColLetter = indexToColumnLetter(prizeCol);   // Column H
+    const winnerRef = adminDb.collection(WINNERS_COLLECTION).doc();
 
-    let resolvedEmail: string | undefined = body.email;
-    if (!resolvedEmail || resolvedEmail === "N/A") {
-      const emailCell =
-        targetRow[emailCol] ||
-        targetRow.find(
-          (cell) => typeof cell === "string" && cell.includes("@")
-        );
-      if (emailCell) resolvedEmail = String(emailCell).trim();
-    }
-
-    // 1. Update Google Sheets with automatic retry protection
-    await withRetry(() =>
+    // Update Google Sheet (Cols G & H), Firestore winner log, and live stage state
+    await Promise.all([
       sheets.spreadsheets.values.update({
         spreadsheetId: SPREADSHEET_ID,
-        range: `'${sheetTitle}'!${statusColLetter}${rowIndex}`,
+        range: `'${sheetTitle}'!${winnerColLetter}${selected.rowIndex}:${prizeColLetter}${selected.rowIndex}`,
         valueInputOption: "USER_ENTERED",
         requestBody: {
-          values: [["CLAIMED"]],
+          values: [["WINNER", prize]],
         },
-      })
-    );
-
-    // 2. Immediately update in-memory cache so all 5 staff lanes & attendee polls see "CLAIMED" right away
-    if (sheetCache && sheetCache.allRows[rowIndex - 1]) {
-      sheetCache.allRows[rowIndex - 1][statusCol] = "CLAIMED";
-    }
-
-    const checkinId =
-      resolvedEmail && resolvedEmail !== "N/A"
-        ? resolvedEmail.toLowerCase().trim()
-        : `row-${rowIndex}`;
+      }),
+      winnerRef.set({
+        rowIndex: selected.rowIndex,
+        name: selected.name,
+        email: selected.email,
+        phone: selected.phone,
+        phoneMasked: maskedPhone,
+        prize,
+        status: "WON",
+        drawnAt,
+        createdAt: FieldValue.serverTimestamp(),
+      }),
+      liveDocRef.set(
+        {
+          isDrawing: false,
+          winner: selected.name,
+          winnerPhoneMasked: maskedPhone,
+          winnerRowIndex: selected.rowIndex,
+          winnerDocId: winnerRef.id,
+          prize,
+          drawnAt,
+          updatedAt: drawnAt,
+        },
+        { merge: true }
+      ),
+    ]);
 
     return NextResponse.json({
       success: true,
-      checkinId,
-      email: resolvedEmail || "N/A",
-      message: "Marked as claimed successfully!",
+      winner: selected.name,
+      winnerPhoneMasked: maskedPhone,
+      winnerRowIndex: selected.rowIndex,
+      winnerDocId: winnerRef.id,
+      prize,
+      remainingPool: eligibleCandidates.length - 1,
     });
   } catch (error: unknown) {
-    console.error("Event Claim Error:", error);
+    console.error("Draw Winner Error:", error);
     const message =
-      error instanceof Error ? error.message : "Failed to update claim status";
+      error instanceof Error ? error.message : "Failed to draw winner";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
