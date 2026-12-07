@@ -5,6 +5,7 @@ import { useEffect, useState, useCallback } from "react";
 import { useSession, signIn } from "next-auth/react";
 import { db } from "@/lib/firebase";
 import { doc, onSnapshot } from "firebase/firestore";
+import QRCode from "qrcode";
 
 const GOOGLE_FORM_REGISTER_URL = "https://forms.gle/CgAFzsogjZd13Hd17";
 
@@ -24,12 +25,13 @@ export default function EventCheckInPage() {
   const [searchInput, setSearchInput] = useState("");
   const [activeQuery, setActiveQuery] = useState<string | null>(null);
   const [attendee, setAttendee] = useState<AttendeeData | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [notRegistered, setNotRegistered] = useState(false);
   const [verifiedAt, setVerifiedAt] = useState<string | null>(null);
 
-  // 🔍 Lookup attendee by Email, Name, or Phone Number
+  // Lookup attendee by Email, Name, or Phone Number
   const checkRegistration = useCallback(async (queryToCheck: string) => {
     const cleaned = queryToCheck.trim();
     if (!cleaned) return;
@@ -96,7 +98,39 @@ export default function EventCheckInPage() {
     }
   }, [session, activeQuery, attendee, errorMsg, checkRegistration]);
 
-  // ⚡ Real-time Firestore listener + 3-second backup poll while waiting on QR screen
+  // Generate QR code locally in browser (zero external API rate limits)
+  useEffect(() => {
+    if (!attendee || attendee.status === "CLAIMED") {
+      setQrDataUrl("");
+      return;
+    }
+
+    const valueToEncode =
+      attendee.email && attendee.email !== "N/A"
+        ? attendee.email
+        : attendee.phone && attendee.phone !== "N/A"
+          ? attendee.phone
+          : attendee.name;
+
+    let cancelled = false;
+    QRCode.toDataURL(valueToEncode, {
+      width: 260,
+      margin: 2,
+      errorCorrectionLevel: "M",
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch((err) => {
+        console.error("QR generation error:", err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [attendee]);
+
+  // Real-time Firestore listener + 15-second backup poll while waiting on QR screen
   useEffect(() => {
     if (!attendee?.checkinId || attendee.status === "CLAIMED") return;
 
@@ -108,9 +142,7 @@ export default function EventCheckInPage() {
 
     const markClaimed = (name?: string, timestamp?: string) => {
       setAttendee((prev) =>
-        prev
-          ? { ...prev, status: "CLAIMED", name: name || prev.name }
-          : null
+        prev ? { ...prev, status: "CLAIMED", name: name || prev.name } : null
       );
       setVerifiedAt(timestamp || new Date().toISOString());
     };
@@ -131,7 +163,7 @@ export default function EventCheckInPage() {
       }
     );
 
-    // 2. Backup Google Sheets poll every 3 seconds until claimed
+    // 2. Backup Google Sheets poll every 15 seconds until claimed
     const pollInterval = setInterval(async () => {
       if (!pollQuery) return;
       try {
@@ -147,13 +179,19 @@ export default function EventCheckInPage() {
       } catch {
         // Ignore transient network errors during polling
       }
-    }, 3000);
+    }, 15000);
 
     return () => {
       unsub();
       clearInterval(pollInterval);
     };
-  }, [attendee?.checkinId, attendee?.status, attendee?.email, attendee?.name, activeQuery]);
+  }, [
+    attendee?.checkinId,
+    attendee?.status,
+    attendee?.email,
+    attendee?.name,
+    activeQuery,
+  ]);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,23 +202,14 @@ export default function EventCheckInPage() {
   const handleReset = () => {
     setActiveQuery(null);
     setAttendee(null);
+    setQrDataUrl("");
     setErrorMsg(null);
     setNotRegistered(false);
     setVerifiedAt(null);
   };
 
-  // Encode email (or fallback phone/name) into QR code so staff scanner resolves immediately
-  const qrValue = attendee
-    ? attendee.email && attendee.email !== "N/A"
-      ? attendee.email
-      : attendee.phone && attendee.phone !== "N/A"
-        ? attendee.phone
-        : attendee.name
-    : "";
-  const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=260x260&margin=10&data=${encodeURIComponent(qrValue)}`;
-
   // ============================================================================
-  // ✅ VIEW 1: VERIFIED / CLAIMED SCREEN (Switched automatically in real-time)
+  // VIEW 1: VERIFIED / CLAIMED SCREEN (Switched automatically in real-time)
   // ============================================================================
   if (attendee && attendee.status === "CLAIMED") {
     return (
@@ -249,7 +278,7 @@ export default function EventCheckInPage() {
   }
 
   // ============================================================================
-  // 📱 VIEW 2: QR CODE PASS (Waiting for Staff Scan & Verification)
+  // VIEW 2: QR CODE PASS (Waiting for Staff Scan & Verification)
   // ============================================================================
   if (attendee && attendee.found) {
     return (
@@ -271,13 +300,19 @@ export default function EventCheckInPage() {
             </p>
           )}
 
-          {/* QR Code Box */}
+          {/* Local Client-Rendered QR Code Box */}
           <div className="bg-white p-4 rounded-2xl inline-block shadow-xl mt-5 mb-5">
-            <img
-              src={qrImageUrl}
-              alt="Attendee Check-in QR Code"
-              className="w-56 h-56 object-contain"
-            />
+            {qrDataUrl ? (
+              <img
+                src={qrDataUrl}
+                alt="Attendee Check-in QR Code"
+                className="w-56 h-56 object-contain"
+              />
+            ) : (
+              <div className="w-56 h-56 flex items-center justify-center text-gray-500 text-xs">
+                กำลังสร้าง QR Code...
+              </div>
+            )}
           </div>
 
           <div className="bg-black/40 border border-white/10 rounded-2xl p-4 mb-6">
@@ -302,7 +337,7 @@ export default function EventCheckInPage() {
   }
 
   // ============================================================================
-  // 🔐 VIEW 3: MULTI-FIELD LOOKUP / GOOGLE SIGN-IN SCREEN
+  // VIEW 3: MULTI-FIELD LOOKUP / GOOGLE SIGN-IN SCREEN
   // ============================================================================
   return (
     <main className="min-h-screen bg-gray-900 flex flex-col items-center justify-center p-5 text-white">
