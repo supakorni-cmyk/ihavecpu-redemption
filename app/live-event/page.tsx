@@ -242,7 +242,7 @@ export default function LiveEventDisplayBoard() {
 
       {/* Background Banner */}
       <div className="absolute inset-0 z-0 opacity-40">
-        <Image src="/event-banner.jpg" alt="Background" fill className="object-cover blur-sm" />
+        <Image src="/960x1920.jpg" alt="Background" fill className="object-cover blur-sm" />
         <div className={`absolute inset-0 transition-colors duration-700 ${isGrandPrize && (isDrawing || winnerNames.length > 0) ? 'bg-gradient-to-b from-yellow-900/80 via-red-900/80 to-gray-900' : 'bg-gradient-to-b from-gray-900/80 to-gray-900'}`} />
       </div>
 
