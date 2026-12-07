@@ -111,7 +111,7 @@ async function getCachedSheetRows(
   const response = await withRetry(() =>
     sheets.spreadsheets.values.get({
       spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A1:Z`,
+      range: `'${sheetTitle}'!A1:J`,
     })
   );
 
@@ -157,12 +157,13 @@ function normalizePhone(raw: string): string {
 // LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
 export async function GET(req: Request) {
   try {
-    const { searchParams } = new URL(req.url);
+const { searchParams } = new URL(req.url);
     const rawQuery = (
       searchParams.get("query") ||
       searchParams.get("email") ||
       ""
     ).trim();
+    const forceFresh = searchParams.get("fresh") === "1";
 
     if (!rawQuery) {
       return NextResponse.json(
@@ -179,7 +180,7 @@ export async function GET(req: Request) {
       /^[\d\s\-+()]+$/.test(rawQuery);
 
     const sheets = await getSheetsInstance();
-    const { allRows } = await getCachedSheetRows(sheets);
+    const { allRows } = await getCachedSheetRows(sheets, forceFresh);
 
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
