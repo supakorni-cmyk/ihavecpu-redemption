@@ -12,6 +12,12 @@ type VerifiedAttendee = {
   name: string;
   phone: string;
   status: string;
+  duplicateNameWarning?: boolean;
+  duplicateClaimedDetails?: Array<{
+    rowIndex: number;
+    email: string;
+    phone: string;
+  }>;
 };
 
 type QueuedClaim = {
@@ -591,6 +597,16 @@ export default function EventCheckInAdminPage() {
         return;
       }
 
+      // If duplicate name was already claimed under another email, pause Auto-Claim so staff can inspect
+      if (record.duplicateNameWarning) {
+        triggerStaffFeedback("warning");
+        setFeedback({
+          type: "warning",
+          text: `⚠️ พบชื่อ "${record.name}" เคยยืนยันสิทธิ์ไปแล้วด้วยอีเมลอื่น กรุณาตรวจสอบก่อนกดยืนยัน`,
+        });
+        return;
+      }
+
       if (fromQrScan && autoClaimOnScan) {
         await executeClaimForRecord(record, true);
       } else {
@@ -642,6 +658,8 @@ export default function EventCheckInAdminPage() {
                 name: data.name || "N/A",
                 phone: data.phone || "N/A",
                 status: data.status || "NOT CLAIMED",
+                duplicateNameWarning: Boolean(data.duplicateNameWarning),
+                duplicateClaimedDetails: data.duplicateClaimedDetails || [],
               },
             ];
 
@@ -696,7 +714,6 @@ export default function EventCheckInAdminPage() {
         { facingMode: "environment" },
         { fps: 10, qrbox: { width: 240, height: 240 } },
         (decodedText) => {
-          // Ignore camera frames while verifying or while Completed Modal is open
           if (scannerPausedRef.current) return;
 
           const scannedValue = decodedText.trim();
@@ -761,7 +778,6 @@ export default function EventCheckInAdminPage() {
     lookupAttendee(manualQuery, false);
   };
 
-  // Keep lastScannedRef cooldown intact on modal close so departing guest isn't re-scanned
   const handleCloseCompletedModal = () => {
     unlockMediaAudio();
     setCompletedModalData(null);
@@ -1190,6 +1206,11 @@ export default function EventCheckInAdminPage() {
                     <p className="text-xs text-gray-300 font-mono truncate">
                       📞 {match.phone} • ✉️ {match.email}
                     </p>
+                    {match.duplicateNameWarning && (
+                      <p className="text-[11px] text-amber-300 mt-1">
+                        ⚠️ ชื่อนี้เคยเช็คอินแล้วด้วยอีเมลอื่น
+                      </p>
+                    )}
                   </div>
                   <span
                     className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase shrink-0 ${
@@ -1244,6 +1265,27 @@ export default function EventCheckInAdminPage() {
                 </p>
               </div>
             </div>
+
+            {/* ⚠️ Duplicate Name Warning Banner */}
+            {attendee.duplicateNameWarning && (
+              <div className="p-4 rounded-2xl bg-amber-500/20 border-2 border-amber-400 text-amber-100 text-left space-y-1.5 shadow-lg">
+                <div className="flex items-center gap-2 font-bold text-amber-300 text-sm">
+                  <span>⚠️ พบชื่อ-นามสกุลซ้ำที่เช็คอินไปแล้ว!</span>
+                </div>
+                <p className="text-xs text-amber-100/90 leading-relaxed">
+                  ชื่อ <strong>{attendee.name}</strong> เคยยืนยันสิทธิ์ไปแล้วด้วยข้อมูลอื่น
+                  กรุณาตรวจสอบบัตรประชาชนว่าไม่ใช่คนเดียวกันที่ลงทะเบียนซ้ำหลายอีเมล:
+                </p>
+                {attendee.duplicateClaimedDetails?.map((dup) => (
+                  <div
+                    key={dup.rowIndex}
+                    className="text-xs font-mono bg-black/40 px-3 py-1.5 rounded-lg border border-amber-400/30 text-amber-200"
+                  >
+                    • แถวที่ {dup.rowIndex}: {dup.email} ({dup.phone})
+                  </div>
+                ))}
+              </div>
+            )}
 
             {attendee.status === "CLAIMED" ? (
               <div className="p-4 rounded-2xl bg-emerald-500/20 border border-emerald-500/40 text-center">

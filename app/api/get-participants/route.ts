@@ -97,7 +97,8 @@ function detectColumnIndexes(headers: string[]) {
 
   return {
     nameCol: 1,                                   // Column B
-    statusCol: checkinIdx !== -1 ? checkinIdx : 9 // Column J (index 9) fallback
+    winnerCol: 7,                                 // Column H
+    statusCol: checkinIdx !== -1 ? checkinIdx : 9 // Column J (index 9)
   };
 }
 
@@ -125,28 +126,55 @@ export async function GET() {
     const allRows = response.data.values || [];
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
-    const { nameCol, statusCol } = detectColumnIndexes(headers);
+    const { nameCol, winnerCol, statusCol } = detectColumnIndexes(headers);
 
-    const verifiedParticipants = dataRows
-      .filter((row) => {
-        const status = String(row[statusCol] || "")
-          .toUpperCase()
-          .trim();
-        return status === "CLAIMED";
-      })
-      .map((row) => String(row[nameCol] || "").trim())
-      .filter((name) => name !== "");
+    // Track names that already won in Column H so they don't inflate ready count
+    const alreadyWonNames = new Set<string>();
+    for (const row of dataRows) {
+      const normName = String(row[nameCol] || "")
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim();
+      const winnerVal = String(row[winnerCol] || "")
+        .toLowerCase()
+        .trim();
+      if (normName && winnerVal.includes("winner")) {
+        alreadyWonNames.add(normName);
+      }
+    }
+
+    // Filter rows with "CLAIMED" in Column J and deduplicate by normalized name
+    const seenNames = new Set<string>();
+    const uniqueParticipants: string[] = [];
+
+    for (const row of dataRows) {
+      const rawName = String(row[nameCol] || "").trim();
+      const normName = rawName.toLowerCase().replace(/\s+/g, " ");
+      const status = String(row[statusCol] || "")
+        .toUpperCase()
+        .trim();
+
+      if (
+        rawName &&
+        status === "CLAIMED" &&
+        !seenNames.has(normName) &&
+        !alreadyWonNames.has(normName)
+      ) {
+        seenNames.add(normName);
+        uniqueParticipants.push(rawName);
+      }
+    }
 
     cachedPool = {
-      participants: verifiedParticipants,
-      totalVerified: verifiedParticipants.length,
+      participants: uniqueParticipants,
+      totalVerified: uniqueParticipants.length,
       fetchedAt: now,
     };
 
     return NextResponse.json({
-      participants: verifiedParticipants,
-      totalVerified: verifiedParticipants.length,
-      count: verifiedParticipants.length,
+      participants: uniqueParticipants,
+      totalVerified: uniqueParticipants.length,
+      count: uniqueParticipants.length,
     });
   } catch (error: unknown) {
     console.error("Get Verified Participants Error:", error);
