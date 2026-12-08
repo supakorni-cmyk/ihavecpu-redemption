@@ -1,3 +1,4 @@
+// app/new-year-party/admin/page.tsx
 "use client";
 
 import { useSession } from "next-auth/react";
@@ -12,7 +13,7 @@ type Prize = {
   image?: string;
 };
 
-export default function LiveEventRemoteControlV2() {
+export default function NewYearPartyRemoteControl() {
   const { data: session, status } = useSession();
 
   const [prizeInput, setPrizeInput] = useState("");
@@ -20,6 +21,7 @@ export default function LiveEventRemoteControlV2() {
   const [prizeImage, setPrizeImage] = useState("");
   const [prizesList, setPrizesList] = useState<Prize[]>([]);
   const [isLoadingPrizes, setIsLoadingPrizes] = useState(true);
+  const [useCustomPrize, setUseCustomPrize] = useState(false);
 
   const [searchTerm, setSearchTerm] = useState("");
   const [qtyInput, setQtyInput] = useState(1);
@@ -37,17 +39,22 @@ export default function LiveEventRemoteControlV2() {
   useEffect(() => {
     const fetchPrizes = async () => {
       try {
-        const res = await fetch("/api/get-prizes");
+        const res = await fetch("/api/get-new-year-prizes", {
+          cache: "no-store",
+        });
         const data = await res.json();
 
         if (data.prizes && data.prizes.length > 0) {
           setPrizesList(data.prizes);
           setPrizeInput(data.prizes[0].name);
-          setPrizeSupporter(data.prizes[0].supporter);
+          setPrizeSupporter(data.prizes[0].supporter || "");
           setPrizeImage(data.prizes[0].image || "");
+        } else {
+          setUseCustomPrize(true);
         }
       } catch (error) {
-        console.error("Failed to fetch prizes", error);
+        console.error("Failed to fetch New Year prizes", error);
+        setUseCustomPrize(true);
       } finally {
         setIsLoadingPrizes(false);
       }
@@ -67,37 +74,43 @@ export default function LiveEventRemoteControlV2() {
   );
 
   useEffect(() => {
-    if (filteredPrizes.length > 0) {
+    if (!useCustomPrize && filteredPrizes.length > 0) {
       const exists = filteredPrizes.some((p) => p.name === prizeInput);
       if (!exists) {
         setPrizeInput(filteredPrizes[0].name);
-        setPrizeSupporter(filteredPrizes[0].supporter);
+        setPrizeSupporter(filteredPrizes[0].supporter || "");
         setPrizeImage(filteredPrizes[0].image || "");
       }
     }
-  }, [searchTerm, filteredPrizes, prizeInput]);
+  }, [searchTerm, filteredPrizes, prizeInput, useCustomPrize]);
 
   const handlePrizeChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const selectedName = e.target.value;
     const selectedPrize = prizesList.find((p) => p.name === selectedName);
     setPrizeInput(selectedName);
     if (selectedPrize) {
-      setPrizeSupporter(selectedPrize.supporter);
+      setPrizeSupporter(selectedPrize.supporter || "");
       setPrizeImage(selectedPrize.image || "");
     }
   };
 
   const handleDrawWinner = async () => {
-    if (!prizeInput) return alert("Please select a prize first!");
+    if (!prizeInput.trim())
+      return alert("Please enter or select a prize first!");
     if (!confirm(`Ready to draw ${qtyInput} winner(s) for: ${prizeInput}?`))
       return;
     setIsProcessing(true);
 
     try {
-      const eventRef = doc(db, "events", "event-lucky-draw-v2");
+      const eventRef = doc(db, "events", "ihavecpu-new-year-party");
 
-      const selectedPrizeObj = prizesList.find((p) => p.name === prizeInput);
+      const selectedPrizeObj = !useCustomPrize
+        ? prizesList.find((p) => p.name === prizeInput)
+        : undefined;
       const currentImage = selectedPrizeObj?.image || prizeImage || null;
+      const currentSupporter = !useCustomPrize
+        ? prizeSupporter || null
+        : null;
 
       await setDoc(
         eventRef,
@@ -105,14 +118,14 @@ export default function LiveEventRemoteControlV2() {
           isDrawing: true,
           currentWinners: [],
           prize: prizeInput,
-          prizeSupporter: prizeSupporter || null,
+          prizeSupporter: currentSupporter,
           prizeImage: currentImage,
           isGrandPrize: isGrandPrize,
         },
         { merge: true }
       );
 
-      const res = await fetch("/api/draw-winner-v2", {
+      const res = await fetch("/api/new-year-draw", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -148,7 +161,7 @@ export default function LiveEventRemoteControlV2() {
       console.error(error);
       alert(error instanceof Error ? error.message : "Draw failed");
       await setDoc(
-        doc(db, "events", "event-lucky-draw-v2"),
+        doc(db, "events", "ihavecpu-new-year-party"),
         { isDrawing: false, currentWinners: [] },
         { merge: true }
       );
@@ -160,7 +173,7 @@ export default function LiveEventRemoteControlV2() {
   const handleResetScreen = async () => {
     if (!confirm("Reset the TV back to the waiting screen?")) return;
     await setDoc(
-      doc(db, "events", "event-lucky-draw-v2"),
+      doc(db, "events", "ihavecpu-new-year-party"),
       {
         isDrawing: false,
         currentWinners: [],
@@ -188,24 +201,51 @@ export default function LiveEventRemoteControlV2() {
       <div className="max-w-md w-full bg-white rounded-2xl shadow-xl border border-gray-200 overflow-hidden mt-10">
         <div className="bg-gray-900 text-white p-6 text-center">
           <span className="text-red-500 font-bold text-sm tracking-widest uppercase mb-1 block">
-            Remote Control (V2)
+            Remote Control
           </span>
-          <h1 className="text-2xl font-black">iHAVECPU BRAND DAY Live Draw</h1>
+          <h1 className="text-2xl font-black">iHAVECPU New Year Party</h1>
         </div>
 
         <div className="p-8 space-y-6">
           <div>
-            <label className="block text-sm font-bold text-gray-700 mb-2">
-              Current Prize (ของรางวัล)
-            </label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="block text-sm font-bold text-gray-700">
+                Current Prize (ของรางวัล)
+              </label>
+              {prizesList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseCustomPrize((prev) => {
+                      const next = !prev;
+                      if (!next && prizesList.length > 0) {
+                        setPrizeInput(prizesList[0].name);
+                        setPrizeSupporter(prizesList[0].supporter || "");
+                        setPrizeImage(prizesList[0].image || "");
+                      } else {
+                        setPrizeInput("");
+                        setPrizeSupporter("");
+                        setPrizeImage("");
+                      }
+                      return next;
+                    });
+                  }}
+                  className="text-xs font-bold text-red-600 hover:underline cursor-pointer"
+                >
+                  {useCustomPrize
+                    ? "เลือกจากรายการของรางวัล"
+                    : "+ พิมพ์ชื่อรางวัลเอง"}
+                </button>
+              )}
+            </div>
 
-            {prizesList.length > 0 && (
+            {!useCustomPrize && prizesList.length > 0 && (
               <div className="mb-2">
                 <input
                   type="text"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="🔍 Search prize name or supporter..."
+                  placeholder="🔍 Search prize name or Support By..."
                   className="w-full p-3 border text-black border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-red-500 outline-none"
                 />
               </div>
@@ -215,7 +255,7 @@ export default function LiveEventRemoteControlV2() {
               <div className="w-full p-4 border text-gray-500 bg-gray-50 border-gray-300 rounded-xl font-bold text-lg animate-pulse">
                 Loading prizes...
               </div>
-            ) : filteredPrizes.length > 0 ? (
+            ) : !useCustomPrize && filteredPrizes.length > 0 ? (
               <select
                 value={prizeInput}
                 onChange={handlePrizeChange}
@@ -223,11 +263,12 @@ export default function LiveEventRemoteControlV2() {
               >
                 {filteredPrizes.map((prize, index) => (
                   <option key={index} value={prize.name}>
-                    {prize.name} {prize.supporter ? `[${prize.supporter}]` : ""}
+                    {prize.name}{" "}
+                    {prize.supporter ? `[Support By: ${prize.supporter}]` : ""}
                   </option>
                 ))}
               </select>
-            ) : prizesList.length > 0 ? (
+            ) : !useCustomPrize && prizesList.length > 0 ? (
               <div className="p-4 border text-center text-gray-500 bg-gray-50 border-gray-300 rounded-xl text-sm font-semibold">
                 No prizes found matching "{searchTerm}"
               </div>
@@ -236,7 +277,7 @@ export default function LiveEventRemoteControlV2() {
                 type="text"
                 value={prizeInput}
                 onChange={(e) => setPrizeInput(e.target.value)}
-                placeholder="Type prize name here..."
+                placeholder="พิมพ์ชื่อของรางวัล เช่น ทองคำ 1 สลึง, iPhone..."
                 className="w-full p-4 border text-black border-gray-300 rounded-xl font-bold text-lg focus:ring-2 focus:ring-red-500 outline-none"
               />
             )}
@@ -276,7 +317,7 @@ export default function LiveEventRemoteControlV2() {
             <button
               onClick={handleDrawWinner}
               disabled={isProcessing || isLoadingPrizes}
-              className={`w-full py-5 rounded-xl font-black text-2xl shadow-lg transition-transform hover:scale-105 active:scale-95 text-white ${
+              className={`w-full py-5 rounded-xl font-black text-2xl shadow-lg transition-transform hover:scale-105 active:scale-95 text-white cursor-pointer ${
                 isGrandPrize
                   ? "bg-gradient-to-r from-yellow-400 via-red-500 to-pink-500 animate-pulse"
                   : "bg-red-500 hover:bg-red-600 disabled:bg-red-300"
@@ -291,7 +332,7 @@ export default function LiveEventRemoteControlV2() {
             <button
               onClick={handleResetScreen}
               disabled={isProcessing}
-              className="w-full bg-gray-200 hover:bg-gray-300 text-gray-800 py-4 rounded-xl font-bold text-lg transition-colors"
+              className="w-full bg-gray-200 hover:bg-gray-300 text-gray-800 py-4 rounded-xl font-bold text-lg transition-colors cursor-pointer"
             >
               Reset TV Screen
             </button>
