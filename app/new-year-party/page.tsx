@@ -277,14 +277,14 @@ export default function NewYearPartyDisplayBoard() {
       {/* Main Cute Party Header */}
       <div className="relative z-20 pt-8 pb-4 px-6 text-center">
         <div
-          className={`inline-flex items-center gap-2 py-2 px-6 rounded-full text-sm md:text-base font-black tracking-wider uppercase mb-3 shadow-lg border-2 ${
+          className={`inline-flex items-center gap-2 py-2 px-6 rounded-full text-sm md:text-base font-black tracking-wider mb-3 shadow-lg border-2 ${
             isGrandPrize
               ? "bg-gradient-to-r from-amber-300 via-yellow-400 to-orange-400 text-amber-950 border-white animate-bounce"
               : "bg-gradient-to-r from-pink-400 via-rose-400 to-amber-300 text-indigo-950 border-white/80"
           }`}
         >
           <span>🎉</span>
-          <span>iHAVECPU Staff Lucky Draw</span>
+          <span>iHAVECPU STAFF LUCKY DRAW</span>
           <span>🎉</span>
         </div>
 
