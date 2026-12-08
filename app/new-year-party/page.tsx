@@ -157,8 +157,13 @@ export default function NewYearPartyDisplayBoard() {
   const parsedShuffling = parseDisplayLabel(shufflingName);
 
   return (
-    <main className="min-h-screen bg-gradient-to-br from-indigo-950 via-purple-900 to-pink-900 flex flex-col relative overflow-hidden select-none text-white">
+    <main className="fixed inset-0 z-[9999] min-h-screen bg-gradient-to-br from-indigo-950 via-purple-900 to-pink-900 flex flex-col overflow-y-auto overflow-x-hidden select-none text-white">
       <style jsx global>{`
+        /* Hide global site navbar/header on the New Year Party stage display */
+        header,
+        nav {
+          display: none !important;
+        }
         @keyframes cuteFloat {
           0%, 100% {
             transform: translateY(0px) rotate(-4deg) scale(1);
