@@ -128,40 +128,19 @@ async function getCachedSheetRows(
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
-  const nameIdx = lowerHeaders.findIndex(
+  // Look specifically for "check in", "checkin", or "claim" (ignore "winner" or "prize")
+  const checkinIdx = lowerHeaders.findIndex(
     (h) =>
-      (h.includes("name") || h.includes("ชื่อ")) &&
-      !h.includes("nickname") &&
-      !h.includes("ชื่อเล่น")
-  );
-
-  const phoneIdx = lowerHeaders.findIndex(
-    (h) =>
-      h.includes("phone") ||
-      h.includes("tel") ||
-      h.includes("mobile") ||
-      h.includes("เบอร์") ||
-      h.includes("โทร")
-  );
-
-  const emailIdx = lowerHeaders.findIndex(
-    (h) => h.includes("email") || h.includes("e-mail") || h.includes("อีเมล")
-  );
-
-  const statusIdx = lowerHeaders.findIndex(
-    (h) =>
-      h.includes("check in") ||
-      h.includes("checkin") ||
-      h.includes("claim") ||
-      h.includes("status") ||
-      h.includes("สถานะ")
+      (h.includes("check in") || h.includes("checkin") || h.includes("claim")) &&
+      !h.includes("winner") &&
+      !h.includes("prize")
   );
 
   return {
-    nameCol: nameIdx !== -1 ? nameIdx : 1,         // Column B
-    phoneCol: phoneIdx !== -1 ? phoneIdx : 4,      // Column E
-    emailCol: emailIdx !== -1 ? emailIdx : 5,      // Column F
-    statusCol: statusIdx !== -1 ? statusIdx : 9,   // Column J
+    nameCol: 1,                                   // Column B
+    phoneCol: 4,                                  // Column E
+    emailCol: 5,                                  // Column F
+    statusCol: checkinIdx !== -1 ? checkinIdx : 8 // Column I (index 8) — change to 9 if your column is J
   };
 }
 
