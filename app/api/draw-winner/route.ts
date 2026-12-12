@@ -23,7 +23,8 @@ export async function POST(req: Request) {
         prizeName = String(body.prize).trim();
       }
 
-      if (body.allowRepeatWinners || body.grandPrizeMode) {
+      // grandPrizeMode no longer enables repeat winners
+      if (body.allowRepeatWinners === true) {
         allowRepeatWinners = true;
       }
     } catch {
@@ -56,21 +57,44 @@ export async function POST(req: Request) {
     });
 
     const rows = response.data.values || [];
+
+    // 1. Collect all normalized names that already won in Column H
+    const alreadyWonNames = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i] || [];
+      const normName = String(row[1] || "")
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim();
+      const winnerStatus = String(row[7] || "").toLowerCase().trim();
+      if (normName && winnerStatus.includes("winner")) {
+        alreadyWonNames.add(normName);
+      }
+    }
+
+    // 2. Build eligible pool: Claimed in Col J, never won in Col H, deduplicated by name
+    const seenNames = new Set<string>();
     const availableParticipants: Array<{ rowIndex: number; name: string }> = [];
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i] || [];
-      const name = String(row[1] || "").trim();          // Column B
-      const winnerStatus = String(row[7] || "").trim();  // Column H
-      const claimStatus = String(row[9] || "").trim();   // Column J
+      const rawName = String(row[1] || "").trim();          // Column B
+      const normName = rawName.toLowerCase().replace(/\s+/g, " ");
+      const claimStatus = String(row[9] || "").trim();      // Column J
 
       const isClaimed = claimStatus.toLowerCase() === "claimed";
-      const alreadyWon = winnerStatus.toLowerCase().includes("winner");
+      const hasAlreadyWon = alreadyWonNames.has(normName);
 
-      if (name && isClaimed && (allowRepeatWinners || !alreadyWon)) {
+      if (
+        rawName &&
+        isClaimed &&
+        !seenNames.has(normName) &&
+        (allowRepeatWinners || !hasAlreadyWon)
+      ) {
+        seenNames.add(normName);
         availableParticipants.push({
           rowIndex: i + 2,
-          name,
+          name: rawName,
         });
       }
     }

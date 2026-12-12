@@ -129,6 +129,7 @@ export default function EventCheckInPage() {
   }, [attendee]);
 
   // Poll /api/event-verify every 4 seconds while waiting on QR screen (Zero Firestore)
+ // Poll /api/event-verify every 2 seconds with fresh=1 while waiting on QR screen
   useEffect(() => {
     if (!attendee?.checkinId || attendee.status === "CLAIMED") return;
 
@@ -137,16 +138,18 @@ export default function EventCheckInPage() {
         ? attendee.email
         : activeQuery || attendee.name;
 
-    const pollInterval = setInterval(async () => {
-      if (!pollQuery) return;
+    let isMounted = true;
+
+    const checkStatus = async () => {
+      if (!pollQuery || !isMounted) return;
       try {
         const res = await fetch(
-          `/api/event-verify?query=${encodeURIComponent(pollQuery)}`,
+          `/api/event-verify?query=${encodeURIComponent(pollQuery)}&fresh=1`,
           { cache: "no-store" }
         );
         if (!res.ok) return;
         const data = await res.json();
-        if (data.found && data.status === "CLAIMED") {
+        if (isMounted && data.found && data.status === "CLAIMED") {
           setAttendee((prev) =>
             prev
               ? { ...prev, status: "CLAIMED", name: data.name || prev.name }
@@ -157,9 +160,14 @@ export default function EventCheckInPage() {
       } catch {
         // Ignore transient network errors during polling
       }
-    }, 4000);
+    };
 
-    return () => clearInterval(pollInterval);
+    const pollInterval = setInterval(checkStatus, 2000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(pollInterval);
+    };
   }, [
     attendee?.checkinId,
     attendee?.status,

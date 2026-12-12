@@ -111,7 +111,7 @@ async function getCachedSheetRows(
   const response = await withRetry(() =>
     sheets.spreadsheets.values.get({
       spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A1:Z`,
+      range: `'${sheetTitle}'!A1:J`,
     })
   );
 
@@ -128,7 +128,6 @@ async function getCachedSheetRows(
 function detectColumnIndexes(headers: string[]) {
   const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
 
-  // Look specifically for "check in", "checkin", or "claim" (ignore "winner" or "prize")
   const checkinIdx = lowerHeaders.findIndex(
     (h) =>
       (h.includes("check in") || h.includes("checkin") || h.includes("claim")) &&
@@ -140,7 +139,7 @@ function detectColumnIndexes(headers: string[]) {
     nameCol: 1,                                   // Column B
     phoneCol: 4,                                  // Column E
     emailCol: 5,                                  // Column F
-    statusCol: checkinIdx !== -1 ? checkinIdx : 8 // Column I (index 8) — change to 9 if your column is J
+    statusCol: checkinIdx !== -1 ? checkinIdx : 9 // Column J (index 9)
   };
 }
 
@@ -154,6 +153,10 @@ function normalizePhone(raw: string): string {
   return digits;
 }
 
+function normalizeName(raw: string): string {
+  return raw.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
 // LOOKUP ATTENDEE(S) BY EMAIL, NAME, OR PHONE NUMBER
 export async function GET(req: Request) {
   try {
@@ -163,6 +166,7 @@ export async function GET(req: Request) {
       searchParams.get("email") ||
       ""
     ).trim();
+    const forceFresh = searchParams.get("fresh") === "1";
 
     if (!rawQuery) {
       return NextResponse.json(
@@ -179,12 +183,35 @@ export async function GET(req: Request) {
       /^[\d\s\-+()]+$/.test(rawQuery);
 
     const sheets = await getSheetsInstance();
-    const { allRows } = await getCachedSheetRows(sheets);
+    const { allRows } = await getCachedSheetRows(sheets, forceFresh);
 
     const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
     const { nameCol, phoneCol, emailCol, statusCol } =
       detectColumnIndexes(headers);
+
+    // Pre-index all rows already marked "CLAIMED" by normalized full name
+    const claimedByName = new Map<
+      string,
+      Array<{ rowIndex: number; email: string; phone: string }>
+    >();
+
+    for (let i = 0; i < dataRows.length; i++) {
+      const r = dataRows[i] || [];
+      const status = String(r[statusCol] || "")
+        .toUpperCase()
+        .trim();
+      if (status !== "CLAIMED") continue;
+
+      const normName = normalizeName(String(r[nameCol] || ""));
+      if (!normName) continue;
+
+      const emailVal = String(r[emailCol] || "").toLowerCase().trim() || "N/A";
+      const phoneVal = String(r[phoneCol] || "").trim() || "N/A";
+      const existing = claimedByName.get(normName) || [];
+      existing.push({ rowIndex: i + 2, email: emailVal, phone: phoneVal });
+      claimedByName.set(normName, existing);
+    }
 
     const matches: Array<{
       found: boolean;
@@ -194,6 +221,12 @@ export async function GET(req: Request) {
       name: string;
       phone: string;
       status: string;
+      duplicateNameWarning: boolean;
+      duplicateClaimedDetails: Array<{
+        rowIndex: number;
+        email: string;
+        phone: string;
+      }>;
     }> = [];
 
     for (let i = 0; i < dataRows.length; i++) {
@@ -217,7 +250,7 @@ export async function GET(req: Request) {
           rowPhoneNormalized.length >= 9 &&
           rowPhoneNormalized === normalizedQueryPhone;
       } else {
-        const normalizedRowName = rowName.toLowerCase().replace(/\s+/g, " ");
+        const normalizedRowName = normalizeName(rowName);
         isMatch =
           normalizedRowName.length > 0 &&
           (normalizedRowName === normalizedText ||
@@ -226,7 +259,18 @@ export async function GET(req: Request) {
 
       if (isMatch) {
         const rowIndex = i + 2;
-        const rawStatus = String(row[statusCol] || "").trim();
+        const rawStatus = String(row[statusCol] || "")
+          .toUpperCase()
+          .trim();
+
+        const normalizedStatus =
+          rawStatus === "CLAIMED" ? "CLAIMED" : "NOT CLAIMED";
+
+        const normName = normalizeName(rowName);
+        const otherClaimedRows = (claimedByName.get(normName) || []).filter(
+          (entry) => entry.rowIndex !== rowIndex
+        );
+
         matches.push({
           found: true,
           rowIndex,
@@ -234,12 +278,11 @@ export async function GET(req: Request) {
           email: rowEmail || "N/A",
           name: rowName || "N/A",
           phone: rowPhoneRaw || "N/A",
-          status: rawStatus ? rawStatus.toUpperCase() : "NOT CLAIMED",
+          status: normalizedStatus,
+          duplicateNameWarning:
+            normalizedStatus !== "CLAIMED" && otherClaimedRows.length > 0,
+          duplicateClaimedDetails: otherClaimedRows,
         });
-
-        if (rawQuery.includes("@") || isPhoneSearch || matches.length >= 10) {
-          break;
-        }
       }
     }
 
@@ -251,9 +294,18 @@ export async function GET(req: Request) {
       });
     }
 
+    // Prioritize CLAIMED rows first, then latest submission (highest rowIndex)
+    matches.sort(
+      (a, b) =>
+        (b.status === "CLAIMED" ? 1 : 0) - (a.status === "CLAIMED" ? 1 : 0) ||
+        b.rowIndex - a.rowIndex
+    );
+
+    const limitedMatches = matches.slice(0, 10);
+
     return NextResponse.json({
-      ...matches[0],
-      matches,
+      ...limitedMatches[0],
+      matches: limitedMatches,
     });
   } catch (error: unknown) {
     console.error("Event Lookup Error:", error);

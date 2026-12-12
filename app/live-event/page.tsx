@@ -242,7 +242,7 @@ export default function LiveEventDisplayBoard() {
 
       {/* Background Banner */}
       <div className="absolute inset-0 z-0 opacity-40">
-        <Image src="/event-banner.jpg" alt="Background" fill className="object-cover blur-sm" />
+        <Image src="/960x1920.jpg" alt="Background" fill className="object-cover blur-sm" object-top/>
         <div className={`absolute inset-0 transition-colors duration-700 ${isGrandPrize && (isDrawing || winnerNames.length > 0) ? 'bg-gradient-to-b from-yellow-900/80 via-red-900/80 to-gray-900' : 'bg-gradient-to-b from-gray-900/80 to-gray-900'}`} />
       </div>
 
@@ -373,7 +373,7 @@ export default function LiveEventDisplayBoard() {
                   {activeShowcasePrize.supporter && (
                     <div className="text-right mb-2 px-1">
                       <span className="text-xs font-semibold text-gray-300 italic">
-                        By {activeShowcasePrize.supporter}
+                        Support By {activeShowcasePrize.supporter}
                       </span>
                     </div>
                   )}
