@@ -3,19 +3,21 @@ import { google } from "googleapis";
 import { NextResponse } from "next/server";
 
 const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_EVENT;
-const TARGET_GID = 1030331899;
+// Hardcoded tab name eliminates extra spreadsheets.get() read calls!
+const SHEET_TITLE = "Form Responses";
 
-// 5-second in-memory cache to protect Google Sheets read quotas across 5 staff lanes
 type CachedSheetData = {
-  sheetTitle: string;
   allRows: string[][];
   fetchedAt: number;
 };
 
 let sheetCache: CachedSheetData | null = null;
-const CACHE_TTL_MS = 5000;
+let inFlightFetch: Promise<CachedSheetData> | null = null;
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
+const CACHE_TTL_MS = 8000;      // 8-second cache for normal/poll reads
+const MIN_REFRESH_GAP_MS = 3000; // Even with ?fresh=1, never hit Google Sheets more than once per 3s per container
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
   let attempt = 0;
   while (true) {
     try {
@@ -39,7 +41,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
         throw err;
       }
 
-      const delayMs = 400 * Math.pow(2, attempt - 1) + Math.random() * 200;
+      const delayMs = 800 * Math.pow(2, attempt - 1) + Math.random() * 300;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
@@ -62,85 +64,60 @@ async function getSheetsInstance() {
   return google.sheets({ version: "v4", auth });
 }
 
-function indexToColumnLetter(index: number): string {
-  let letter = "";
-  let temp = index;
-  while (temp >= 0) {
-    letter = String.fromCharCode((temp % 26) + 65) + letter;
-    temp = Math.floor(temp / 26) - 1;
-  }
-  return letter;
-}
-
-async function resolveSheetTitle(sheets: ReturnType<typeof google.sheets>) {
-  if (!SPREADSHEET_ID) {
-    throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
-  }
-
-  const meta = await withRetry(() =>
-    sheets.spreadsheets.get({
-      spreadsheetId: SPREADSHEET_ID,
-      fields: "sheets.properties(sheetId,title)",
-    })
-  );
-
-  const allSheets = meta.data.sheets || [];
-  const matchedSheet =
-    allSheets.find((s) => s.properties?.sheetId === TARGET_GID) ||
-    allSheets.find((s) => s.properties?.title === "Form Responses") ||
-    allSheets[0];
-
-  const title = matchedSheet?.properties?.title;
-  if (!title) {
-    throw new Error("No sheet tabs found in this spreadsheet");
-  }
-
-  return title;
-}
-
 async function getCachedSheetRows(
   sheets: ReturnType<typeof google.sheets>,
   forceRefresh = false
 ): Promise<CachedSheetData> {
-  const now = Date.now();
-  if (!forceRefresh && sheetCache && now - sheetCache.fetchedAt < CACHE_TTL_MS) {
-    return sheetCache;
+  if (!SPREADSHEET_ID) {
+    throw new Error("Missing GOOGLE_SHEET_ID_EVENT environment variable");
   }
 
-  const sheetTitle = sheetCache?.sheetTitle || (await resolveSheetTitle(sheets));
-  const response = await withRetry(() =>
-    sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A1:J`,
-    })
-  );
+  const now = Date.now();
 
-  sheetCache = {
-    sheetTitle,
-    allRows: response.data.values || [],
-    fetchedAt: now,
-  };
-  return sheetCache;
-}
+  // 1. Return valid cache
+  if (sheetCache) {
+    const age = now - sheetCache.fetchedAt;
+    if (!forceRefresh && age < CACHE_TTL_MS) {
+      return sheetCache;
+    }
+    // Protect Google Sheets 60 reads/min quota even when ?fresh=1 is passed
+    if (forceRefresh && age < MIN_REFRESH_GAP_MS) {
+      return sheetCache;
+    }
+  }
 
-// Column mapping matching Form Responses & draw-winner/route.ts:
-// B(1): Name | E(4): Phone | F(5): Email | H(7): Winner | I(8): Prize | J(9): Claim Status
-function detectColumnIndexes(headers: string[]) {
-  const lowerHeaders = headers.map((h) => (h || "").toLowerCase().trim());
+  // 2. Deduplicate concurrent requests hitting the same container at the exact same moment
+  if (inFlightFetch) {
+    return inFlightFetch;
+  }
 
-  const checkinIdx = lowerHeaders.findIndex(
-    (h) =>
-      (h.includes("check in") || h.includes("checkin") || h.includes("claim")) &&
-      !h.includes("winner") &&
-      !h.includes("prize")
-  );
+  inFlightFetch = (async () => {
+    try {
+      const response = await withRetry(() =>
+        sheets.spreadsheets.values.get({
+          spreadsheetId: SPREADSHEET_ID,
+          range: `'${SHEET_TITLE}'!A1:J`,
+        })
+      );
 
-  return {
-    nameCol: 1,                                   // Column B
-    phoneCol: 4,                                  // Column E
-    emailCol: 5,                                  // Column F
-    statusCol: checkinIdx !== -1 ? checkinIdx : 9 // Column J (index 9)
-  };
+      sheetCache = {
+        allRows: response.data.values || [],
+        fetchedAt: Date.now(),
+      };
+      return sheetCache;
+    } catch (err) {
+      // If Google Sheets hits 429 Quota Exceeded, serve stale cache instead of failing staff check-in!
+      if (sheetCache) {
+        console.warn("Serving stale sheetCache due to Google Sheets rate limit");
+        return sheetCache;
+      }
+      throw err;
+    } finally {
+      inFlightFetch = null;
+    }
+  })();
+
+  return inFlightFetch;
 }
 
 function normalizePhone(raw: string): string {
@@ -185,12 +162,13 @@ export async function GET(req: Request) {
     const sheets = await getSheetsInstance();
     const { allRows } = await getCachedSheetRows(sheets, forceFresh);
 
-    const headers = allRows[0] || [];
     const dataRows = allRows.slice(1);
-    const { nameCol, phoneCol, emailCol, statusCol } =
-      detectColumnIndexes(headers);
+    // Fixed column indexes: B(1): Name | E(4): Phone | F(5): Email | J(9): Claim Status
+    const nameCol = 1;
+    const phoneCol = 4;
+    const emailCol = 5;
+    const statusCol = 9;
 
-    // Pre-index all rows already marked "CLAIMED" by normalized full name
     const claimedByName = new Map<
       string,
       Array<{ rowIndex: number; email: string; phone: string }>
@@ -294,7 +272,6 @@ export async function GET(req: Request) {
       });
     }
 
-    // Prioritize CLAIMED rows first, then latest submission (highest rowIndex)
     matches.sort(
       (a, b) =>
         (b.status === "CLAIMED" ? 1 : 0) - (a.status === "CLAIMED" ? 1 : 0) ||
@@ -315,11 +292,11 @@ export async function GET(req: Request) {
   }
 }
 
-// MARK AS CLAIMED IN GOOGLE SHEETS (ZERO FIREBASE)
+// MARK AS CLAIMED IN GOOGLE SHEETS (ZERO EXTRA READ CALLS!)
 export async function POST(req: Request) {
   try {
     const body = await req.json();
-    const { rowIndex } = body;
+    const { rowIndex, email } = body;
 
     if (!rowIndex) {
       return NextResponse.json(
@@ -329,29 +306,12 @@ export async function POST(req: Request) {
     }
 
     const sheets = await getSheetsInstance();
-    const cached = await getCachedSheetRows(sheets);
-    const { sheetTitle, allRows } = cached;
 
-    const headers = allRows[0] || [];
-    const targetRow = allRows[rowIndex - 1] || [];
-    const { emailCol, statusCol } = detectColumnIndexes(headers);
-    const statusColLetter = indexToColumnLetter(statusCol); // Column J
-
-    let resolvedEmail: string | undefined = body.email;
-    if (!resolvedEmail || resolvedEmail === "N/A") {
-      const emailCell =
-        targetRow[emailCol] ||
-        targetRow.find(
-          (cell) => typeof cell === "string" && cell.includes("@")
-        );
-      if (emailCell) resolvedEmail = String(emailCell).trim();
-    }
-
-    // 1. Update Google Sheets with automatic retry protection
+    // Direct write to Column J without calling getCachedSheetRows first (saves 1 read request!)
     await withRetry(() =>
       sheets.spreadsheets.values.update({
         spreadsheetId: SPREADSHEET_ID,
-        range: `'${sheetTitle}'!${statusColLetter}${rowIndex}`,
+        range: `'${SHEET_TITLE}'!J${rowIndex}`,
         valueInputOption: "USER_ENTERED",
         requestBody: {
           values: [["CLAIMED"]],
@@ -359,20 +319,20 @@ export async function POST(req: Request) {
       })
     );
 
-    // 2. Immediately update in-memory cache so all 5 staff lanes & attendee polls see "CLAIMED" right away
+    // Update local cache if present
     if (sheetCache && sheetCache.allRows[rowIndex - 1]) {
-      sheetCache.allRows[rowIndex - 1][statusCol] = "CLAIMED";
+      sheetCache.allRows[rowIndex - 1][9] = "CLAIMED";
     }
 
     const checkinId =
-      resolvedEmail && resolvedEmail !== "N/A"
-        ? resolvedEmail.toLowerCase().trim()
+      email && email !== "N/A"
+        ? String(email).toLowerCase().trim()
         : `row-${rowIndex}`;
 
     return NextResponse.json({
       success: true,
       checkinId,
-      email: resolvedEmail || "N/A",
+      email: email || "N/A",
       message: "Marked as claimed successfully!",
     });
   } catch (error: unknown) {

@@ -140,11 +140,11 @@ export default function EventCheckInPage() {
 
     let isMounted = true;
 
-    const checkStatus = async () => {
+const checkStatus = async () => {
       if (!pollQuery || !isMounted) return;
       try {
         const res = await fetch(
-          `/api/event-verify?query=${encodeURIComponent(pollQuery)}&fresh=1`,
+          `/api/event-verify?query=${encodeURIComponent(pollQuery)}`,
           { cache: "no-store" }
         );
         if (!res.ok) return;
@@ -158,11 +158,11 @@ export default function EventCheckInPage() {
           setVerifiedAt(new Date().toISOString());
         }
       } catch {
-        // Ignore transient network errors during polling
+        // Ignore transient network errors
       }
     };
 
-    const pollInterval = setInterval(checkStatus, 2000);
+    const pollInterval = setInterval(checkStatus, 6000);
 
     return () => {
       isMounted = false;

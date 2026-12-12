@@ -10,7 +10,7 @@ let cachedPool: {
   totalVerified: number;
   fetchedAt: number;
 } | null = null;
-const CACHE_TTL_MS = 5000;
+const CACHE_TTL_MS = 15000;
 
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
   let attempt = 0;
