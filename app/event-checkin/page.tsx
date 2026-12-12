@@ -332,7 +332,7 @@ export default function EventCheckInPage() {
           <h1 className="text-3xl font-extrabold tracking-tight text-white">
             iHAVECPU
           </h1>
-          <p className="text-lg font-bold text-red-500">CHIANG MAI</p>
+          <p className="text-lg font-bold text-red-500">EVENT PASS</p>
           <p className="text-sm text-gray-300 mt-2">
             กรอกอีเมล ชื่อ-นามสกุล หรือเบอร์โทรศัพท์ที่ใช้ลงทะเบียนเพื่อรับ QR Code
           </p>
