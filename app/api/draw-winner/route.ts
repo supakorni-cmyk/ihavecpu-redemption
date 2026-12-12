@@ -3,6 +3,44 @@ import { google } from "googleapis";
 import { NextResponse } from "next/server";
 import crypto from "crypto";
 
+const SHEET_TITLE = "Form Responses";
+
+let cachedRows: {
+  rows: string[][];
+  fetchedAt: number;
+} | null = null;
+const CACHE_TTL_MS = 10000; // Reuse pool if drawn within 10s
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 4): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      attempt++;
+      const status =
+        typeof err === "object" && err !== null && "code" in err
+          ? Number((err as { code?: number | string }).code)
+          : undefined;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isRetryable =
+        status === 429 ||
+        status === 503 ||
+        status === 500 ||
+        msg.includes("Quota exceeded") ||
+        msg.includes("Rate Limit") ||
+        msg.includes("ECONNRESET");
+
+      if (!isRetryable || attempt >= maxRetries) {
+        throw err;
+      }
+
+      const delayMs = 1000 * Math.pow(2, attempt - 1) + Math.random() * 400;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 export async function POST(req: Request) {
   try {
     let qty = 1;
@@ -23,7 +61,6 @@ export async function POST(req: Request) {
         prizeName = String(body.prize).trim();
       }
 
-      // grandPrizeMode no longer enables repeat winners
       if (body.allowRepeatWinners === true) {
         allowRepeatWinners = true;
       }
@@ -49,14 +86,31 @@ export async function POST(req: Request) {
 
     const sheets = google.sheets({ version: "v4", auth });
 
-    // Read columns A through J from 'Form Responses'
-    // Index mapping: B=1 (Name), H=7 (Winner Status), I=8 (Prize), J=9 (Claim Status)
-    const response = await sheets.spreadsheets.values.get({
-      spreadsheetId,
-      range: "'Form Responses'!A2:J",
-    });
+    // Read columns A through J with retry & cache fallback so rate limits never block a live draw
+    const now = Date.now();
+    let rows: string[][] = [];
 
-    const rows = response.data.values || [];
+    if (cachedRows && now - cachedRows.fetchedAt < CACHE_TTL_MS) {
+      rows = cachedRows.rows;
+    } else {
+      try {
+        const response = await withRetry(() =>
+          sheets.spreadsheets.values.get({
+            spreadsheetId,
+            range: `'${SHEET_TITLE}'!A2:J`,
+          })
+        );
+        rows = response.data.values || [];
+        cachedRows = { rows, fetchedAt: Date.now() };
+      } catch (readErr) {
+        if (cachedRows) {
+          console.warn("Using cached rows for draw due to Sheets read quota");
+          rows = cachedRows.rows;
+        } else {
+          throw readErr;
+        }
+      }
+    }
 
     // 1. Collect all normalized names that already won in Column H
     const alreadyWonNames = new Set<string>();
@@ -78,9 +132,9 @@ export async function POST(req: Request) {
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i] || [];
-      const rawName = String(row[1] || "").trim();          // Column B
+      const rawName = String(row[1] || "").trim();
       const normName = rawName.toLowerCase().replace(/\s+/g, " ");
-      const claimStatus = String(row[9] || "").trim();      // Column J
+      const claimStatus = String(row[9] || "").trim();
 
       const isClaimed = claimStatus.toLowerCase() === "claimed";
       const hasAlreadyWon = alreadyWonNames.has(normName);
@@ -123,19 +177,32 @@ export async function POST(req: Request) {
     }
     const winners = pool.slice(0, qty);
 
-    // Write "Winner" in Column H and Prize Name in Column I
+    // Write "Winner" in Column H and Prize Name in Column I (uses WRITE quota, not READ quota)
     const updateData = winners.map((winner) => ({
-      range: `'Form Responses'!H${winner.rowIndex}:I${winner.rowIndex}`,
+      range: `'${SHEET_TITLE}'!H${winner.rowIndex}:I${winner.rowIndex}`,
       values: [["Winner", prizeName]],
     }));
 
-    await sheets.spreadsheets.values.batchUpdate({
-      spreadsheetId,
-      requestBody: {
-        valueInputOption: "USER_ENTERED",
-        data: updateData,
-      },
-    });
+    await withRetry(() =>
+      sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          valueInputOption: "USER_ENTERED",
+          data: updateData,
+        },
+      })
+    );
+
+    // Immediately mark winners inside local cache so back-to-back draws cannot pick them again
+    if (cachedRows) {
+      for (const w of winners) {
+        const idx = w.rowIndex - 2;
+        if (cachedRows.rows[idx]) {
+          cachedRows.rows[idx][7] = "Winner";
+          cachedRows.rows[idx][8] = prizeName;
+        }
+      }
+    }
 
     const winnerNames = winners.map((w) => w.name);
 
