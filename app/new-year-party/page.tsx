@@ -8,6 +8,7 @@ import { doc, onSnapshot } from "firebase/firestore";
 
 type PrizeItem = {
   name: string;
+  qty?: number;
   image?: string;
   value?: string;
   supporter?: string;
@@ -464,7 +465,7 @@ export default function NewYearPartyDisplayBoard() {
 
                   {activeShowcasePrize.supporter && (
                     <p className="text-xs font-bold text-purple-600 mb-1">
-                      By {activeShowcasePrize.supporter}
+                      Supported by {activeShowcasePrize.supporter}
                     </p>
                   )}
 
@@ -484,6 +485,14 @@ export default function NewYearPartyDisplayBoard() {
                   <h3 className="text-xl md:text-2xl font-black text-indigo-950 mt-2 line-clamp-2 px-2">
                     {activeShowcasePrize.name}
                   </h3>
+
+                  {typeof activeShowcasePrize.qty === "number" && (
+                    <div className="mt-2.5">
+                      <span className="inline-block px-3.5 py-1 rounded-full bg-indigo-100 text-indigo-800 text-xs md:text-sm font-extrabold">
+                        จำนวน {activeShowcasePrize.qty} รางวัล
+                      </span>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="w-40 h-40 mx-auto mb-6 rounded-full bg-white/15 border-4 border-pink-300/50 flex items-center justify-center shadow-xl">

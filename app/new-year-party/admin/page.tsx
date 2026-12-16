@@ -8,6 +8,7 @@ import { doc, setDoc } from "firebase/firestore";
 
 type Prize = {
   name: string;
+  qty?: number;
   value: string;
   supporter: string;
   image?: string;
@@ -28,54 +29,70 @@ export default function NewYearPartyRemoteControl() {
   const [isGrandPrize, setIsGrandPrize] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  const adminEmails = (process.env.NEXT_PUBLIC_ADMIN_EMAIL || "")
-    .split(",")
-    .map((email) => email.trim().toLowerCase());
+  const EXTRA_NEW_YEAR_ADMINS = [
+    "sophisa.p@ihavecpu.com",
+    "nichapa.w@ihavecpu.com",
+  ];
+
+const adminEmails = [
+    ...(process.env.NEXT_PUBLIC_ADMIN_EMAIL || "")
+      .split(",")
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean),
+    ...EXTRA_NEW_YEAR_ADMINS,
+  ];
 
   const isAdmin = session?.user?.email
-    ? adminEmails.includes(session.user.email.toLowerCase())
+    ? adminEmails.includes(session.user.email.toLowerCase().trim())
     : false;
 
-  const fetchPrizes = useCallback(async (preserveSelection = false) => {
-    setIsLoadingPrizes(true);
-    try {
-      const res = await fetch("/api/get-new-year-prizes", {
-        cache: "no-store",
-      });
-      const data = await res.json();
+  const applyPrizeSelection = useCallback((selected: Prize) => {
+    setPrizeInput(selected.name);
+    setPrizeSupporter(selected.supporter || "");
+    setPrizeImage(selected.image || "");
+    setQtyInput(
+      typeof selected.qty === "number" && selected.qty > 0 ? selected.qty : 1
+    );
+  }, []);
 
-      if (data.prizes && data.prizes.length > 0) {
-        setPrizesList(data.prizes);
-        setUseCustomPrize(false);
+  const fetchPrizes = useCallback(
+    async (preserveSelection = false) => {
+      setIsLoadingPrizes(true);
+      try {
+        const res = await fetch("/api/get-new-year-prizes", {
+          cache: "no-store",
+        });
+        const data = await res.json();
 
-        if (!preserveSelection) {
-          setPrizeInput(data.prizes[0].name);
-          setPrizeSupporter(data.prizes[0].supporter || "");
-          setPrizeImage(data.prizes[0].image || "");
-        } else {
-          const matched = data.prizes.find(
-            (p: Prize) => p.name === prizeInput
-          );
-          if (matched) {
-            setPrizeSupporter(matched.supporter || "");
-            setPrizeImage(matched.image || "");
+        if (data.prizes && data.prizes.length > 0) {
+          setPrizesList(data.prizes);
+          setUseCustomPrize(false);
+
+          if (!preserveSelection) {
+            applyPrizeSelection(data.prizes[0]);
           } else {
-            setPrizeInput(data.prizes[0].name);
-            setPrizeSupporter(data.prizes[0].supporter || "");
-            setPrizeImage(data.prizes[0].image || "");
+            const matched = data.prizes.find(
+              (p: Prize) => p.name === prizeInput
+            );
+            if (matched) {
+              applyPrizeSelection(matched);
+            } else {
+              applyPrizeSelection(data.prizes[0]);
+            }
           }
+        } else {
+          setPrizesList([]);
+          setUseCustomPrize(true);
         }
-      } else {
-        setPrizesList([]);
+      } catch (error) {
+        console.error("Failed to fetch New Year prizes", error);
         setUseCustomPrize(true);
+      } finally {
+        setIsLoadingPrizes(false);
       }
-    } catch (error) {
-      console.error("Failed to fetch New Year prizes", error);
-      setUseCustomPrize(true);
-    } finally {
-      setIsLoadingPrizes(false);
-    }
-  }, [prizeInput]);
+    },
+    [applyPrizeSelection, prizeInput]
+  );
 
   useEffect(() => {
     if (isAdmin) {
@@ -92,19 +109,13 @@ export default function NewYearPartyRemoteControl() {
       p.supporter?.toLowerCase().includes(searchTerm.toLowerCase())
   );
 
-  const selectPrize = (selected: Prize) => {
-    setPrizeInput(selected.name);
-    setPrizeSupporter(selected.supporter || "");
-    setPrizeImage(selected.image || "");
-  };
-
   const handlePrizeDropdownChange = (
     e: React.ChangeEvent<HTMLSelectElement>
   ) => {
     const selectedName = e.target.value;
     const selectedPrize = prizesList.find((p) => p.name === selectedName);
     if (selectedPrize) {
-      selectPrize(selectedPrize);
+      applyPrizeSelection(selectedPrize);
     } else {
       setPrizeInput(selectedName);
     }
@@ -248,11 +259,12 @@ export default function NewYearPartyRemoteControl() {
                       setUseCustomPrize((prev) => {
                         const next = !prev;
                         if (!next && prizesList.length > 0) {
-                          selectPrize(prizesList[0]);
+                          applyPrizeSelection(prizesList[0]);
                         } else {
                           setPrizeInput("");
                           setPrizeSupporter("");
                           setPrizeImage("");
+                          setQtyInput(1);
                         }
                         return next;
                       });
@@ -291,7 +303,8 @@ export default function NewYearPartyRemoteControl() {
                   {filteredPrizes.map((prize, index) => (
                     <option key={`${prize.name}-${index}`} value={prize.name}>
                       {index + 1}. {prize.name}
-                      {prize.supporter ? ` (Support By: ${prize.supporter})` : ""}
+                      {typeof prize.qty === "number" ? ` (${prize.qty} รางวัล)` : ""}
+                      {prize.supporter ? ` — Support By: ${prize.supporter}` : ""}
                     </option>
                   ))}
                 </select>
@@ -305,7 +318,7 @@ export default function NewYearPartyRemoteControl() {
                         <button
                           key={`${item.name}-${idx}`}
                           type="button"
-                          onClick={() => selectPrize(item)}
+                          onClick={() => applyPrizeSelection(item)}
                           className={`w-full text-left px-3.5 py-2.5 rounded-xl border transition-all flex items-center justify-between gap-2 cursor-pointer ${
                             isSelected
                               ? "bg-purple-600 text-white border-purple-700 shadow-sm"
@@ -328,11 +341,25 @@ export default function NewYearPartyRemoteControl() {
                               </p>
                             )}
                           </div>
-                          {isSelected && (
-                            <span className="text-xs font-black px-2 py-0.5 rounded-full bg-white text-purple-700 shrink-0">
-                              ✓ เลือกอยู่
-                            </span>
-                          )}
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {typeof item.qty === "number" && (
+                              <span
+                                className={`text-[11px] font-extrabold px-2 py-0.5 rounded-full ${
+                                  isSelected
+                                    ? "bg-purple-800 text-amber-200"
+                                    : "bg-indigo-100 text-indigo-800"
+                                }`}
+                              >
+                                x{item.qty}
+                              </span>
+                            )}
+                            {isSelected && (
+                              <span className="text-xs font-black px-2 py-0.5 rounded-full bg-white text-purple-700">
+                                ✓ เลือกอยู่
+                              </span>
+                            )}
+                          </div>
                         </button>
                       );
                     })}
@@ -368,7 +395,7 @@ export default function NewYearPartyRemoteControl() {
               <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700">
-                    รางวัลที่จะขึ้นหน้าจอ TV
+                    รางวัลที่จะขึ้นหน้าจอ TV • สุ่ม {qtyInput} รางวัล
                   </p>
                   <p className="text-base font-black text-gray-900 truncate">
                     {prizeInput}
@@ -384,15 +411,20 @@ export default function NewYearPartyRemoteControl() {
             )}
           </div>
 
-          {/* Quantity Input */}
+          {/* Quantity Input (Auto-filled from Google Sheet Column B, still editable) */}
           <div>
-            <label className="block text-sm font-extrabold text-gray-800 mb-2">
-              Quantity (จำนวนผู้โชคดี)
-            </label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="block text-sm font-extrabold text-gray-800">
+                Quantity (จำนวนผู้โชคดี)
+              </label>
+              <span className="text-xs font-semibold text-gray-500">
+                ดึงอัตโนมัติจาก Sheet (แก้ไขได้)
+              </span>
+            </div>
             <input
               type="number"
               min="1"
-              max="20"
+              max="50"
               value={qtyInput}
               onChange={(e) => setQtyInput(Number(e.target.value))}
               className="w-full p-3.5 border text-black border-gray-300 rounded-xl font-bold text-lg focus:ring-2 focus:ring-purple-500 outline-none"

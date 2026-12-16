@@ -7,6 +7,7 @@ const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID_NEW_YEAR;
 let cachedPrizes: {
   prizes: Array<{
     name: string;
+    qty: number;
     value: string;
     supporter: string;
     image?: string;
@@ -64,20 +65,24 @@ export async function GET() {
     const sheetTitle = prizeTab.properties.title;
 
     // Exact column structure:
-    // Column A (index 0): ของรางวัล | Column B (index 1): Support By
+    // Column A (index 0): ของรางวัล | Column B (index 1): Qty | Column C (index 2): Support By
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId: SPREADSHEET_ID,
-      range: `'${sheetTitle}'!A2:B`,
+      range: `'${sheetTitle}'!A2:C`,
     });
 
     const rows = response.data.values || [];
 
     const prizes = rows
-      .map((row) => ({
-        name: String(row[0] || "").trim(),       // Column A: ของรางวัล
-        value: "",
-        supporter: String(row[1] || "").trim(),  // Column B: Support By
-      }))
+      .map((row) => {
+        const rawQty = parseInt(String(row[1] || "").trim(), 10);
+        return {
+          name: String(row[0] || "").trim(),                       // Column A: ของรางวัล
+          qty: !isNaN(rawQty) && rawQty > 0 ? rawQty : 1,         // Column B: Qty
+          value: "",
+          supporter: String(row[2] || "").trim(),                  // Column C: Support By
+        };
+      })
       .filter((p) => p.name !== "");
 
     cachedPrizes = {
