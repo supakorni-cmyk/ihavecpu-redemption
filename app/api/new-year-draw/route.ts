@@ -42,7 +42,6 @@ export async function POST(req: Request) {
 
     const sheets = google.sheets({ version: "v4", auth });
 
-    // Resolve the first tab in the Employee List spreadsheet
     const meta = await sheets.spreadsheets.get({
       spreadsheetId,
       fields: "sheets.properties(title)",
@@ -55,23 +54,22 @@ export async function POST(req: Request) {
       );
     }
 
-    // Exact column layout:
-    // A(0): id / รหัส | B(1): name / ชื่อ | C(2): department / แผนก | D(3): position / ตำแหน่ง | E(4): Winner | F(5): Prize
+    // Column layout:
+    // A(0): NO. | B(1): name / ชื่อ | C(2): department / แผนก | D(3): Winner | E(4): Prize
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId,
-      range: `'${sheetTitle}'!A2:F`,
+      range: `'${sheetTitle}'!A2:E`,
     });
 
     const rows = response.data.values || [];
 
-    // Track employees who already won in Column E so they aren't drawn twice
     const alreadyWonNames = new Set<string>();
     for (const row of rows) {
       const normName = String(row[1] || "")
         .toLowerCase()
         .replace(/\s+/g, " ")
         .trim();
-      const winnerStatus = String(row[4] || "").toLowerCase().trim();
+      const winnerStatus = String(row[3] || "").toLowerCase().trim(); // Column D: Winner
       if (normName && winnerStatus.includes("winner")) {
         alreadyWonNames.add(normName);
       }
@@ -82,21 +80,17 @@ export async function POST(req: Request) {
       rowIndex: number;
       name: string;
       department: string;
-      position: string;
       displayLabel: string;
     }> = [];
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i] || [];
-      const name = String(row[1] || "").trim();        // Column B
+      const name = String(row[1] || "").trim();       // Column B: name / ชื่อ
       if (!name) continue;
 
       const normName = name.toLowerCase().replace(/\s+/g, " ");
-      const department = String(row[2] || "").trim();  // Column C
-      const position = String(row[3] || "").trim();    // Column D
-
-      const subtitle = [position, department].filter(Boolean).join(" - ");
-      const displayLabel = subtitle ? `${name}\n${subtitle}` : name;
+      const department = String(row[2] || "").trim(); // Column C: department / แผนก
+      const displayLabel = department ? `${name}\n${department}` : name;
 
       if (
         !seenNames.has(normName) &&
@@ -107,7 +101,6 @@ export async function POST(req: Request) {
           rowIndex: i + 2,
           name,
           department,
-          position,
           displayLabel,
         });
       }
@@ -129,7 +122,6 @@ export async function POST(req: Request) {
       );
     }
 
-    // Cryptographically unbiased Fisher-Yates shuffle
     const pool = [...availableEmployees];
     for (let i = pool.length - 1; i > 0; i--) {
       const j = crypto.randomInt(0, i + 1);
@@ -137,9 +129,9 @@ export async function POST(req: Request) {
     }
     const winners = pool.slice(0, qty);
 
-    // Write "Winner" in Column E and Prize Name in Column F
+    // Write "Winner" in Column D and Prize Name in Column E
     const updateData = winners.map((winner) => ({
-      range: `'${sheetTitle}'!E${winner.rowIndex}:F${winner.rowIndex}`,
+      range: `'${sheetTitle}'!D${winner.rowIndex}:E${winner.rowIndex}`,
       values: [["Winner", prizeName]],
     }));
 

@@ -37,18 +37,10 @@ export async function GET() {
       scopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"],
     });
 
-    const spreadsheetId = process.env.GOOGLE_SHEET_ID_NEW_YEAR;
-    if (!spreadsheetId) {
-      return NextResponse.json(
-        { error: "Missing GOOGLE_SHEET_ID_NEW_YEAR environment variable" },
-        { status: 500 }
-      );
-    }
-
     const sheets = google.sheets({ version: "v4", auth });
 
     const meta = await sheets.spreadsheets.get({
-      spreadsheetId,
+      spreadsheetId: SPREADSHEET_ID,
       fields: "sheets.properties(title)",
     });
     const sheetTitle = meta.data.sheets?.[0]?.properties?.title;
@@ -59,10 +51,11 @@ export async function GET() {
       );
     }
 
-    // A(0): id | B(1): name | C(2): department | D(3): position | E(4): Winner | F(5): Prize
+    // Column layout:
+    // A(0): NO. | B(1): name / ชื่อ | C(2): department / แผนก | D(3): Winner | E(4): Prize
     const response = await sheets.spreadsheets.values.get({
-      spreadsheetId,
-      range: `'${sheetTitle}'!A2:F`,
+      spreadsheetId: SPREADSHEET_ID,
+      range: `'${sheetTitle}'!A2:E`,
     });
 
     const rows = response.data.values || [];
@@ -73,7 +66,7 @@ export async function GET() {
         .toLowerCase()
         .replace(/\s+/g, " ")
         .trim();
-      const winnerVal = String(row[4] || "").toLowerCase().trim();
+      const winnerVal = String(row[3] || "").toLowerCase().trim(); // Column D: Winner
       if (normName && winnerVal.includes("winner")) {
         alreadyWonNames.add(normName);
       }
@@ -83,15 +76,13 @@ export async function GET() {
     const employees: string[] = [];
 
     for (const row of rows) {
-      const name = String(row[1] || "").trim();        // Column B
+      const name = String(row[1] || "").trim();       // Column B: name / ชื่อ
       if (!name) continue;
 
       const normName = name.toLowerCase().replace(/\s+/g, " ");
-      const department = String(row[2] || "").trim();  // Column C
-      const position = String(row[3] || "").trim();    // Column D
+      const department = String(row[2] || "").trim(); // Column C: department / แผนก
 
-      const subtitle = [position, department].filter(Boolean).join(" - ");
-      const displayLabel = subtitle ? `${name}\n${subtitle}` : name;
+      const displayLabel = department ? `${name}\n${department}` : name;
 
       if (!seenNames.has(normName) && !alreadyWonNames.has(normName)) {
         seenNames.add(normName);
