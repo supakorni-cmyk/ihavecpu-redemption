@@ -85,7 +85,7 @@ export default function Home() {
         </div>
         
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-          {/* Promo Card: Intel Gamer Days 2026
+          Promo Card: Intel Gamer Days 2026
           <div className="bg-white rounded-2xl border border-gray-200 shadow-sm hover:shadow-xl transition-shadow overflow-hidden flex flex-col">
               <Image 
               src="/intelgd26_1x1.jpg" 
@@ -116,7 +116,7 @@ export default function Home() {
               <Link href="/intel-gamer-days-2026" className="block w-full text-center bg-gray-900 text-white font-medium py-3 rounded-lg hover:bg-red-600 transition-colors">
                 ดูรายละเอียดเพิ่มเติม &rarr;
               </Link>
-            </div> */}
+            </div>
           </div>
 
           {/* ⚡ DYNAMIC CAMPAIGNS FROM FIRESTORE CMS ⚡ */}
